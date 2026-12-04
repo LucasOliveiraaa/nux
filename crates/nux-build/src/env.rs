@@ -1,8 +1,10 @@
 //! What build commands can see of their dependencies.
 //!
 //! Every dependency, direct or not, contributes:
-//! - its `set_bin` directory to `PATH` (links in `bin/` only exist once the
-//!   whole sync succeeded);
+//! - its command, linked under the name `set_bin` gives it (as in `bin/`,
+//!   whose links only exist once the whole sync succeeded), and its `set_bin`
+//!   directory and `bin/` directory to `PATH`, so every program it installs
+//!   is found;
 //! - for each `export_lib`, its header directory to `CPATH` and `CPPFLAGS`,
 //!   its library directory to `LIBRARY_PATH`, `LD_LIBRARY_PATH` and
 //!   `LDFLAGS` (with an rpath, so installed executables find the library at
@@ -23,6 +25,9 @@ use crate::{BuildPlan, Step};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DependencyExports {
+    /// Commands by link name, pointing at their executable: what `bin/`
+    /// will hold once the sync succeeds. Direct dependencies first.
+    pub links: Vec<(String, PathBuf)>,
     pub bin: Vec<PathBuf>,
     pub include: Vec<PathBuf>,
     pub lib: Vec<PathBuf>,
@@ -52,10 +57,25 @@ impl DependencyExports {
             }
 
             let prefix = &dep.paths.install;
-            if let Some(bin) = &dep.package.bin
-                && let Some(dir) = prefix.join(bin).parent()
-            {
-                push_unique(&mut exports.bin, dir.to_path_buf());
+            if let Some(bin) = &dep.package.bin {
+                let target = prefix.join(bin);
+                let name = match &dep.package.bin_name {
+                    Some(name) => Some(name.clone()),
+                    None => target.file_name().map(|n| n.to_string_lossy().into_owned()),
+                };
+                if let Some(name) = name
+                    && !exports.links.iter().any(|(n, _)| *n == name)
+                {
+                    exports.links.push((name, target.clone()));
+                }
+                if let Some(dir) = target.parent() {
+                    push_unique(&mut exports.bin, dir.to_path_buf());
+                }
+            }
+            // Other programs it installs, like `foo-config` next to a library.
+            let conventional = prefix.join("bin");
+            if conventional.is_dir() {
+                push_unique(&mut exports.bin, conventional);
             }
             for library in &dep.package.libraries {
                 if let Some(include) = &library.include {
@@ -161,6 +181,7 @@ mod tests {
     #[test]
     fn vars_extend_the_base_environment() {
         let exports = DependencyExports {
+            links: vec![],
             bin: vec![],
             include: vec!["/p/z/include".into()],
             lib: vec!["/p/z/lib".into()],

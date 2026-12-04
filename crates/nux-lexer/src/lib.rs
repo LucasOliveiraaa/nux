@@ -1,5 +1,6 @@
 mod cache;
 pub mod diagnostic;
+pub mod shell;
 pub mod source;
 mod tokens;
 
@@ -140,8 +141,14 @@ impl Lexer {
                     let open = open.range.clone();
 
                     // The body is shell code, not nux: keep it verbatim.
-                    let Some(close) = find_bash_end(text, open.end) else {
-                        return Err(LexError::new("unclosed bash block", span(open)));
+                    let close = match shell::block_end(text, open.end) {
+                        Ok(Some(close)) => close,
+                        Ok(None) => {
+                            return Err(LexError::new("unclosed bash block", span(open)));
+                        }
+                        Err(e) => {
+                            return Err(LexError::new(e.message, span(e.offset..e.offset + 1)));
+                        }
                     };
                     push(TokenKind::OBrace, open.clone());
                     push(TokenKind::BashBody, open.end..close);
@@ -209,37 +216,6 @@ impl Lexer {
     }
 }
 
-/// Byte offset of the matching `}` for a bash block whose `{` ends at `start`.
-/// Quotes, backslash escapes and `#` comments are skipped so braces inside
-/// them do not count.
-fn find_bash_end(text: &str, start: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut depth = 0usize;
-    let mut i = start;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 1,
-            b'\'' => i += 1 + text[i + 1..].find('\'')?,
-            b'"' => {
-                i += 1;
-                while *bytes.get(i)? != b'"' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-            }
-            b'#' if i == start || bytes[i - 1].is_ascii_whitespace() => {
-                i += text[i..].find('\n')?;
-            }
-            b'{' => depth += 1,
-            b'}' if depth == 0 => return Some(i),
-            b'}' => depth -= 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Converts the engine's 0-based (line, byte column) to a byte offset in `text`.
 fn offset_of(text: &str, line: usize, column: usize) -> usize {
     let line_start: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
@@ -277,9 +253,12 @@ mod tests {
     fn keywords_win_over_identifiers() {
         use TokenKind::*;
         assert_eq!(
-            kinds("program bash let if else while return true false programs bashful returned"),
+            kinds(
+                "program unsafe bash let if else while return true false programs unsafely bashful returned"
+            ),
             vec![
-                Program, Bash, Let, If, Else, While, Return, True, False, Ident, Ident, Ident, Eof
+                Program, Unsafe, Bash, Let, If, Else, While, Return, True, False, Ident, Ident,
+                Ident, Ident, Eof
             ]
         );
     }
@@ -344,6 +323,34 @@ mod tests {
             tokens[2].content,
             "\n  ./bootstrap --prefix=${p} -- \"}\" '{' # {\n  make\n"
         );
+    }
+
+    #[test]
+    fn bash_blocks_end_after_their_here_documents() {
+        use TokenKind::*;
+        let src = "bash {\n  cat << EOF\n}\nit's\nEOF\n} x";
+        let tokens = lex(src).unwrap();
+        let kinds: Vec<_> = tokens.iter().map(|t| t.kind).collect();
+        assert_eq!(kinds, vec![Bash, OBrace, BashBody, CBrace, Ident, Eof]);
+        assert_eq!(tokens[2].content, "\n  cat << EOF\n}\nit's\nEOF\n");
+
+        // Unfinished shell code is reported where it starts.
+        let err = lex("bash {\n  if true; then\n    make\n}").unwrap_err();
+        assert_eq!(err.message, "`if` has no closing `fi`");
+        assert_eq!(err.span.range(), 9..10);
+        let err = lex("bash { echo 'oops }").unwrap_err();
+        assert_eq!(err.message, "`'` has no closing `'`");
+        assert_eq!(err.span.range(), 12..13);
+    }
+
+    #[test]
+    fn unsafe_bash_body_is_raw() {
+        use TokenKind::*;
+        let src = "unsafe bash {\n  cd /tmp && echo '}'\n}";
+        let tokens = lex(src).unwrap();
+        let kinds: Vec<_> = tokens.iter().map(|t| t.kind).collect();
+        assert_eq!(kinds, vec![Unsafe, Bash, OBrace, BashBody, CBrace, Eof]);
+        assert_eq!(tokens[3].content, "\n  cd /tmp && echo '}'\n");
     }
 
     #[test]

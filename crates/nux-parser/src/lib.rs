@@ -50,6 +50,7 @@ fn describe_kind(kind: TokenKind) -> String {
     match kind {
         TokenKind::Ident
         | TokenKind::Str
+        | TokenKind::TextBlock
         | TokenKind::Num
         | TokenKind::BashBody
         | TokenKind::Eof => kind.to_string(),
@@ -63,10 +64,44 @@ fn describe_token(token: &Token) -> String {
         TokenKind::Eof => "end of input".to_string(),
         TokenKind::Ident => format!("identifier `{}`", token.content),
         TokenKind::Str => "string literal".to_string(),
+        TokenKind::TextBlock => "text block".to_string(),
         TokenKind::Num => format!("number `{}`", token.content),
         TokenKind::BashBody => "bash body".to_string(),
         _ => format!("`{}`", token.content),
     }
+}
+
+/// The text of a `"""` block: without the line break after the opening
+/// quotes, without the indentation its lines share, and without the
+/// indentation of the closing quotes' line. Backslashes are plain text.
+fn text_block(raw: &str) -> String {
+    let raw = raw
+        .strip_prefix("\r\n")
+        .or_else(|| raw.strip_prefix('\n'))
+        .unwrap_or(raw);
+    let mut lines: Vec<&str> = raw.split('\n').collect();
+    // The closing quotes on a line of their own end the text with a newline.
+    if lines.len() > 1 && lines.last().is_some_and(|l| l.trim().is_empty()) {
+        *lines.last_mut().expect("not empty") = "";
+    }
+    let indent = |line: &str| line.len() - line.trim_start_matches([' ', '\t']).len();
+    let common = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| &l[..indent(l)])
+        .reduce(|a, b| {
+            let shared = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+            &a[..shared]
+        })
+        .unwrap_or("");
+    lines
+        .iter()
+        .map(|line| {
+            line.strip_prefix(common)
+                .unwrap_or(line.trim_start_matches([' ', '\t']))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Resolves backslash escapes in the body of a string literal. Unknown
@@ -277,52 +312,31 @@ impl<'a> Parser<'a> {
     /// This accounts for multi-line commands in this form:
     /// foo \
     ///     bar
-    fn split_commands(&self, raw: &str) -> Vec<String> {
-        let mut commands = Vec::new();
-        let mut current_command = String::new();
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.ends_with('\\') {
-                current_command.push_str(trimmed.trim_end_matches('\\').trim());
-                current_command.push(' ');
-            } else {
-                current_command.push_str(trimmed);
-                commands.push(current_command.clone());
-                current_command.clear();
-            }
-        }
-        if !current_command.is_empty() {
-            commands.push(current_command);
-        }
-        commands
-    }
-
+    /// `bash { ... }` or `unsafe bash { ... }`. Both split their body into
+    /// commands the same way (see [`nux_lexer::shell`]); `unsafe` only marks
+    /// them to run outside the build sandbox.
     fn parse_bash_statement(&mut self) -> Result<ast::Statement> {
-        let is_unsafe = if self.is_kind(TokenKind::Unsafe) {
-            self.next(); // consume 'unsafe'
-            true
+        let unsafe_span = if self.is_kind(TokenKind::Unsafe) {
+            Some(self.expect(TokenKind::Unsafe)?.span)
         } else {
-            false
+            None
         };
-        let start = self.expect(TokenKind::Bash)?.span;
+        let bash = self.expect(TokenKind::Bash)?.span;
         self.expect(TokenKind::OBrace)?;
-        let command = self.expect(TokenKind::BashBody)?.content.clone();
+        let body = self.expect(TokenKind::BashBody)?.content.clone();
         let end = self.expect(TokenKind::CBrace)?.span;
-        let commands = if is_unsafe {
-            vec![command]
-        } else {
-            self.split_commands(&command)
-        };
+        let span = join(unsafe_span.unwrap_or(bash), end);
+        // The lexer already checked the body, so this only fails on bodies
+        // it did not produce.
+        let commands =
+            nux_lexer::shell::split(&body).map_err(|e| ParseError::new(e.message, span))?;
 
         Ok(ast::Statement {
             kind: ast::StatementKind::Bash {
-                is_unsafe,
+                is_unsafe: unsafe_span.is_some(),
                 commands,
             },
-            span: join(start, end),
+            span,
         })
     }
 
@@ -529,6 +543,10 @@ impl<'a> Parser<'a> {
                 // Remove the surrounding quotes
                 let raw = &token.content[1..token.content.len() - 1];
                 ast::ExprKind::Literal(ast::Literal::String(unescape(raw)))
+            }
+            TokenKind::TextBlock => {
+                let raw = &token.content[3..token.content.len() - 3];
+                ast::ExprKind::Literal(ast::Literal::Text(text_block(raw)))
             }
             TokenKind::True => ast::ExprKind::Literal(ast::Literal::Boolean(true)),
             TokenKind::False => ast::ExprKind::Literal(ast::Literal::Boolean(false)),
@@ -861,6 +879,31 @@ mod tests {
     }
 
     #[test]
+    fn text_blocks() {
+        let text = |body: &str| {
+            let (_, program) = parse_body(&format!("f({body});"));
+            let ExprKind::FunctionCall { args, .. } = &only_expr(&program).kind else {
+                panic!()
+            };
+            match &args[0].value().kind {
+                ExprKind::Literal(Literal::Text(text)) => text.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        // Dedented; the closing line ends the text with a newline.
+        assert_eq!(
+            text("\"\"\"\n        #!/bin/sh\n          exec \"$@\" # \\n\n        \"\"\""),
+            "#!/bin/sh\n  exec \"$@\" # \\n\n"
+        );
+        assert_eq!(text(r#""""one line""""#), "one line");
+        assert_eq!(
+            text(r#""""a "quoted" ""word"" b""""#),
+            r#"a "quoted" ""word"" b"#
+        );
+        assert_eq!(text("\"\"\"\n  a\n\n    b\"\"\""), "a\n\n  b");
+    }
+
+    #[test]
     fn list_literals() {
         let (arena, program) = parse_body(r#"let xs = ["a", 1 + 2, [], [x],];"#);
         check_nesting(&program);
@@ -898,6 +941,37 @@ mod tests {
             panic!()
         };
         assert_eq!(args.len(), 2);
+    }
+
+    #[test]
+    fn unsafe_bash_blocks() {
+        let (arena, program) =
+            parse_body("bash { make } unsafe bash {\n  cd /tmp \\\n    && ls\n  echo hi\n}");
+        let blocks: Vec<_> = program
+            .statements
+            .iter()
+            .map(|s| match &s.kind {
+                StatementKind::Bash {
+                    is_unsafe,
+                    commands,
+                } => (*is_unsafe, commands.clone(), text(&arena, s.span)),
+                other => panic!("unexpected statement {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            blocks[0],
+            (false, vec!["make".to_string()], "bash { make }")
+        );
+        // Split like `bash`; the span starts at `unsafe`.
+        assert!(blocks[1].0);
+        assert_eq!(blocks[1].1, ["cd /tmp && ls", "echo hi"]);
+        assert!(blocks[1].2.starts_with("unsafe bash {"));
+        assert!(blocks[1].2.ends_with('}'));
+
+        assert_eq!(
+            parse_err("program p { unsafe { ls } }"),
+            ("expected `bash`, found `{`".into(), 19..20)
+        );
     }
 
     #[test]

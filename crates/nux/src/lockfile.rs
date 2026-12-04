@@ -437,6 +437,7 @@ mod tests {
             kind,
             tag: tag.map(Into::into),
             proxy: Some("p".into()),
+            root: None,
         };
         assert_eq!(
             source_id(&source(SourceKind::Git("u".into()), Some("v1"))),

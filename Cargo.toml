@@ -10,6 +10,8 @@ members = [
     "crates/nux-log",
     "crates/nux-parser",
     "crates/nux-resolver",
+    "crates/nux-serviced",
+    "crates/nux-serviced-proto",
     "crates/tfla",
 ]
 
@@ -27,6 +29,8 @@ nux-lexer = { path = "crates/nux-lexer" }
 nux-log = { path = "crates/nux-log" }
 nux-parser = { path = "crates/nux-parser" }
 nux-resolver = { path = "crates/nux-resolver" }
+nux-serviced = { path = "crates/nux-serviced" }
+nux-serviced-proto = { path = "crates/nux-serviced-proto" }
 tfla = { path = "crates/tfla" }
 
 anyhow = "1.0"
@@ -37,6 +41,7 @@ regex-automata = "0.4.14"
 serde_json = "1.0.149"
 sha2 = "0.10.9"
 thiserror = "2.0.18"
+tokio = { version = "1.54.1", features = ["full"] }
 toml = "1.1.8"
 toml_edit = "0.25.13"
 

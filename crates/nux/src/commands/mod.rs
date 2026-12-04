@@ -12,6 +12,7 @@ pub mod purge;
 pub mod remove;
 pub mod reset;
 pub mod status;
+pub mod svc;
 pub mod sync;
 
 /// Takes the workspace lock for a command that changes the workspace.

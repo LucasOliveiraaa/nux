@@ -12,7 +12,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nux_eval::{BashCommand, Dependency, EvalResult, HostBinary, Library, Source, VersionDef};
+use nux_eval::{
+    BashCommand, Dependency, EvalResult, HostBinary, Library, Service, Source, VersionDef,
+};
 
 pub mod graph;
 pub mod order;
@@ -39,10 +41,15 @@ pub struct PackageVersion {
     pub commands: Vec<BashCommand>,
     pub bin: Option<String>,
     pub bin_name: Option<String>,
+    pub bin_script: Option<String>,
+    /// `private_artifact` paths, relative to the build directory.
+    pub private_artifacts: Vec<String>,
     /// Libraries registered by `export_lib`.
     pub libraries: Vec<Library>,
     /// Set when the host already provides this version.
     pub host: Option<HostBinary>,
+    /// Services registered by `service`.
+    pub services: Vec<Service>,
     parsed: Version,
 }
 
@@ -97,10 +104,17 @@ pub struct ResolvedPackage {
     pub bin: Option<String>,
     /// Its link name in `bin/`, if `set_bin` gave one.
     pub bin_name: Option<String>,
+    /// `set_bin(script = ...)`: the script to write as `bin` after the build.
+    pub bin_script: Option<String>,
+    /// `private_artifact` paths, relative to the build directory: moved
+    /// into the install prefix's private directory after the build.
+    pub private_artifacts: Vec<String>,
     /// Libraries registered by `export_lib`.
     pub libraries: Vec<Library>,
     /// Set when the host already provides this version.
     pub host: Option<HostBinary>,
+    /// Services registered by `service`, run from the install prefix.
+    pub services: Vec<Service>,
     /// Sorted by name, then requirement; each one appears earlier in the plan.
     pub dependencies: Vec<ResolvedDependency>,
 }
@@ -271,8 +285,11 @@ impl Resolver {
             commands: def.commands,
             bin: def.bin,
             bin_name: def.bin_name,
+            bin_script: def.bin_script,
+            private_artifacts: def.private_artifacts,
             libraries: def.libraries,
             host: def.host,
+            services: def.services,
             parsed,
         });
         Ok(id)
@@ -397,8 +414,11 @@ impl Resolver {
             commands: version.commands.clone(),
             bin: version.bin.clone(),
             bin_name: version.bin_name.clone(),
+            bin_script: version.bin_script.clone(),
+            private_artifacts: version.private_artifacts.clone(),
             libraries: version.libraries.clone(),
             host: version.host.clone(),
+            services: version.services.clone(),
             dependencies,
         }
     }

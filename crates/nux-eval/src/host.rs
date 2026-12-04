@@ -17,6 +17,9 @@ pub struct Host {
     exclude: Vec<PathBuf>,
     /// `host_version` runs a process; each executable is asked once.
     versions: Mutex<HashMap<PathBuf, Option<String>>>,
+    /// Where Nux installs packages, `<dir>/<name>/<version>/install`; see
+    /// [`Host::installing_to`].
+    packages: Option<PathBuf>,
 }
 
 impl Host {
@@ -29,7 +32,23 @@ impl Host {
             search_path,
             exclude,
             versions: Mutex::new(HashMap::new()),
+            packages: None,
         }
+    }
+
+    /// Packages install to `<packages>/<name>/<version>/install` (the
+    /// workspace's `packages/` directory), so `private_artifact` can return
+    /// where its artifact will be. Without it, the path it returns starts
+    /// with `$NUX_PREFIX`, for the shell to expand.
+    pub fn installing_to(mut self, packages: impl Into<PathBuf>) -> Self {
+        self.packages = Some(packages.into());
+        self
+    }
+
+    /// The install prefix of `name` `version`, if known.
+    pub(crate) fn install_prefix(&self, name: &str, version: &str) -> Option<PathBuf> {
+        let packages = self.packages.as_ref()?;
+        Some(packages.join(name).join(version).join("install"))
     }
 
     /// Searches `$PATH`, ignoring everything under `exclude`.

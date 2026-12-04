@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::commands::svc::SvcCommand;
 use crate::environment::Selection;
 use crate::help::Topic;
 
@@ -15,6 +16,7 @@ pub enum Command {
     Sync {
         environment: Selection,
         yes: bool,
+        allow_unsafe: bool,
         locked: bool,
         wait: bool,
     },
@@ -26,12 +28,14 @@ pub enum Command {
         packages: Vec<(String, Option<String>)>,
         environment: Selection,
         yes: bool,
+        allow_unsafe: bool,
         wait: bool,
     },
     Remove {
         packages: Vec<String>,
         environment: Selection,
         yes: bool,
+        allow_unsafe: bool,
         wait: bool,
     },
     Clean {
@@ -52,6 +56,7 @@ pub enum Command {
         dry_run: bool,
         wait: bool,
     },
+    Svc(SvcCommand),
 }
 
 /// A usage error; the message is meant to be followed by [`CliError::hint`].
@@ -134,6 +139,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, CliError
         Topic::Clean => parse_clean(args),
         Topic::Purge => parse_purge(args),
         Topic::Reset => parse_reset(args),
+        Topic::Svc => parse_svc(args),
         Topic::Help => unreachable!("handled above"),
     };
     parsed.map_err(|error| CliError {
@@ -156,10 +162,11 @@ fn parse_init(args: impl Iterator<Item = String>) -> Result<Command, CliError> {
 
 fn parse_sync(mut args: impl Iterator<Item = String>) -> Result<Command, CliError> {
     let mut environment = Selection::default();
-    let (mut yes, mut locked, mut wait) = (false, false, false);
+    let (mut yes, mut allow_unsafe, mut locked, mut wait) = (false, false, false, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-y" | "--yes" => yes = true,
+            "--allow-unsafe" => allow_unsafe = true,
             "--locked" => locked = true,
             "--wait" => wait = true,
             _ if environment_option(&arg, &mut args, &mut environment)? => {}
@@ -169,6 +176,7 @@ fn parse_sync(mut args: impl Iterator<Item = String>) -> Result<Command, CliErro
     Ok(Command::Sync {
         environment,
         yes,
+        allow_unsafe,
         locked,
         wait,
     })
@@ -190,16 +198,18 @@ struct EditArgs {
     packages: Vec<String>,
     environment: Selection,
     yes: bool,
+    allow_unsafe: bool,
     wait: bool,
 }
 
 /// Parses `install` and `remove`.
 fn parse_edit(mut args: impl Iterator<Item = String>, command: &str) -> Result<EditArgs, CliError> {
     let mut environment = Selection::default();
-    let (mut packages, mut yes, mut wait) = (Vec::new(), false, false);
+    let (mut packages, mut yes, mut allow_unsafe, mut wait) = (Vec::new(), false, false, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-y" | "--yes" => yes = true,
+            "--allow-unsafe" => allow_unsafe = true,
             "--wait" => wait = true,
             _ if environment_option(&arg, &mut args, &mut environment)? => {}
             _ if arg.starts_with('-') => return Err(unexpected(&arg, command)),
@@ -218,6 +228,7 @@ fn parse_edit(mut args: impl Iterator<Item = String>, command: &str) -> Result<E
         packages,
         environment,
         yes,
+        allow_unsafe,
         wait,
     })
 }
@@ -227,6 +238,7 @@ fn parse_install(args: impl Iterator<Item = String>) -> Result<Command, CliError
         packages,
         environment,
         yes,
+        allow_unsafe,
         wait,
     } = parse_edit(args, "install")?;
     let mut parsed: Vec<(String, Option<String>)> = Vec::new();
@@ -254,6 +266,7 @@ fn parse_install(args: impl Iterator<Item = String>) -> Result<Command, CliError
         packages: parsed,
         environment,
         yes,
+        allow_unsafe,
         wait,
     })
 }
@@ -263,6 +276,7 @@ fn parse_remove(args: impl Iterator<Item = String>) -> Result<Command, CliError>
         packages,
         environment,
         yes,
+        allow_unsafe,
         wait,
     } = parse_edit(args, "remove")?;
     if let Some(package) = packages.iter().find(|p| p.contains('@')) {
@@ -274,6 +288,7 @@ fn parse_remove(args: impl Iterator<Item = String>) -> Result<Command, CliError>
         packages,
         environment,
         yes,
+        allow_unsafe,
         wait,
     })
 }
@@ -311,6 +326,110 @@ fn parse_purge(args: impl Iterator<Item = String>) -> Result<Command, CliError> 
         }
     }
     Ok(Command::Purge { yes, dry_run, wait })
+}
+
+/// `nux svc <subcommand> ...`.
+fn parse_svc(mut args: impl Iterator<Item = String>) -> Result<Command, CliError> {
+    const SUBCOMMANDS: &str = "list, status, start, stop, restart, logs, reload, daemon, shutdown";
+    let Some(subcommand) = args.next() else {
+        return Err(CliError::new(format!(
+            "`svc` expects a subcommand ({SUBCOMMANDS})"
+        )));
+    };
+    let rest: Vec<String> = args.collect();
+    let unexpected_in = |arg: &str| {
+        CliError::new(format!(
+            "unexpected argument `{arg}` for `svc {subcommand}`"
+        ))
+    };
+    let no_options = |args: &[String]| match args.iter().find(|a| a.starts_with('-')) {
+        Some(option) => Err(unexpected_in(option)),
+        None => Ok(()),
+    };
+    let names = |args: Vec<String>| -> Result<Vec<String>, CliError> {
+        no_options(&args)?;
+        if args.is_empty() {
+            return Err(CliError::new(format!(
+                "`svc {subcommand}` expects at least one service"
+            )));
+        }
+        let mut names = Vec::new();
+        for name in args {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    };
+    let one = |args: Vec<String>| -> Result<String, CliError> {
+        let mut names = names(args)?;
+        if names.len() > 1 {
+            return Err(unexpected_in(&names[1]));
+        }
+        Ok(names.remove(0))
+    };
+    let none = |args: Vec<String>| match args.first() {
+        Some(arg) => Err(unexpected_in(arg)),
+        None => Ok(()),
+    };
+    let command = match subcommand.as_str() {
+        "list" | "ls" => none(rest).map(|()| SvcCommand::List)?,
+        "status" => SvcCommand::Status { name: one(rest)? },
+        "start" => SvcCommand::Start {
+            names: names(rest)?,
+        },
+        "stop" => SvcCommand::Stop {
+            names: names(rest)?,
+        },
+        "restart" => SvcCommand::Restart {
+            names: names(rest)?,
+        },
+        "reload" => none(rest).map(|()| SvcCommand::Reload)?,
+        "shutdown" => none(rest).map(|()| SvcCommand::Shutdown)?,
+        "daemon" => match rest.as_slice() {
+            [] => SvcCommand::Daemon { foreground: false },
+            [flag] if flag == "--foreground" => SvcCommand::Daemon { foreground: true },
+            [arg, ..] => {
+                return Err(unexpected_in(if arg == "--foreground" {
+                    &rest[1]
+                } else {
+                    arg
+                }));
+            }
+        },
+        "logs" => {
+            let (mut name, mut lines, mut follow) = (None, 50, false);
+            let mut rest = rest.into_iter();
+            while let Some(arg) = rest.next() {
+                match arg.as_str() {
+                    "-f" | "--follow" => follow = true,
+                    "-n" | "--lines" => {
+                        let value = rest.next().unwrap_or_default();
+                        lines = value.parse().map_err(|_| {
+                            CliError::new(format!(
+                                "`{arg}` expects a number of lines, found `{value}`"
+                            ))
+                        })?;
+                    }
+                    _ if arg.starts_with('-') => return Err(unexpected_in(&arg)),
+                    _ if name.is_some() => return Err(unexpected_in(&arg)),
+                    _ => name = Some(arg),
+                }
+            }
+            let name = name.ok_or_else(|| CliError::new("`svc logs` expects a service"))?;
+            SvcCommand::Logs {
+                name,
+                lines,
+                follow,
+            }
+        }
+        _ => {
+            return Err(CliError::new(format!(
+                "unknown subcommand `{subcommand}` for `svc` (subcommands: {SUBCOMMANDS})"
+            )));
+        }
+    };
+    Ok(Command::Svc(command))
 }
 
 fn parse_reset(args: impl Iterator<Item = String>) -> Result<Command, CliError> {
@@ -399,6 +518,7 @@ mod tests {
         Ok(Command::Sync {
             environment: env(path),
             yes: false,
+            allow_unsafe: false,
             locked: false,
             wait: false,
         })
@@ -432,7 +552,7 @@ mod tests {
         assert_eq!(
             run(&["help", "build"]),
             err(
-                "no help for `build`, which is not a command (commands: init, sync, status, install, remove, clean, purge, reset, help)"
+                "no help for `build`, which is not a command (commands: init, sync, status, install, remove, clean, purge, reset, svc, help)"
             )
         );
         assert_eq!(
@@ -466,6 +586,7 @@ mod tests {
         let yes = Ok(Command::Sync {
             environment: env(Some("dev")),
             yes: true,
+            allow_unsafe: false,
             locked: false,
             wait: false,
         });
@@ -476,6 +597,7 @@ mod tests {
             Ok(Command::Sync {
                 environment: env(None),
                 yes: false,
+                allow_unsafe: false,
                 locked: true,
                 wait: true
             })
@@ -483,11 +605,91 @@ mod tests {
         let global = Ok(Command::Sync {
             environment: global(),
             yes: false,
+            allow_unsafe: false,
             locked: false,
             wait: false,
         });
         assert_eq!(run(&["sync", "-g"]), global);
+        assert_eq!(
+            run(&["sync", "-y", "--allow-unsafe"]),
+            Ok(Command::Sync {
+                environment: env(None),
+                yes: true,
+                allow_unsafe: true,
+                locked: false,
+                wait: false,
+            })
+        );
+        assert_eq!(
+            run(&["install", "jq", "--allow-unsafe"]),
+            Ok(Command::Install {
+                packages: vec![("jq".into(), None)],
+                environment: env(None),
+                yes: false,
+                allow_unsafe: true,
+                wait: false,
+            })
+        );
         assert_eq!(run(&["sync", "--global"]), global);
+    }
+
+    #[test]
+    fn svc() {
+        let svc = |command| Ok(Command::Svc(command));
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(run(&["svc", "list"]), svc(SvcCommand::List));
+        assert_eq!(run(&["svc", "ls"]), svc(SvcCommand::List));
+        assert_eq!(
+            run(&["svc", "start", "db", "web", "db"]),
+            svc(SvcCommand::Start {
+                names: names(&["db", "web"])
+            })
+        );
+        assert_eq!(
+            run(&["svc", "status", "web"]),
+            svc(SvcCommand::Status { name: "web".into() })
+        );
+        assert_eq!(
+            run(&["svc", "logs", "-f", "web", "-n", "5"]),
+            svc(SvcCommand::Logs {
+                name: "web".into(),
+                lines: 5,
+                follow: true
+            })
+        );
+        assert_eq!(
+            run(&["svc", "daemon", "--foreground"]),
+            svc(SvcCommand::Daemon { foreground: true })
+        );
+        assert_eq!(run(&["svc", "--help"]), Ok(Command::Help(Some(Topic::Svc))));
+        assert_eq!(
+            run(&["svc"]),
+            err(
+                "`svc` expects a subcommand (list, status, start, stop, restart, logs, reload, daemon, shutdown)"
+            )
+        );
+        assert_eq!(
+            run(&["svc", "start"]),
+            err("`svc start` expects at least one service")
+        );
+        assert_eq!(
+            run(&["svc", "status", "a", "b"]),
+            err("unexpected argument `b` for `svc status`")
+        );
+        assert_eq!(
+            run(&["svc", "logs", "web", "-n", "many"]),
+            err("`-n` expects a number of lines, found `many`")
+        );
+        assert_eq!(
+            run(&["svc", "list", "--all"]),
+            err("unexpected argument `--all` for `svc list`")
+        );
+        assert_eq!(
+            run(&["svc", "boot"]),
+            err(
+                "unknown subcommand `boot` for `svc` (subcommands: list, status, start, stop, restart, logs, reload, daemon, shutdown)"
+            )
+        );
     }
 
     #[test]
@@ -501,6 +703,7 @@ mod tests {
                 packages,
                 environment,
                 yes,
+                allow_unsafe: false,
                 wait,
             })
         };
@@ -552,6 +755,7 @@ mod tests {
                 packages,
                 environment,
                 yes: false,
+                allow_unsafe: false,
                 wait: false,
             })
         };

@@ -64,6 +64,10 @@ impl Lexer {
         if dsf.get("KEY")?.as_str()? != key() {
             return None;
         }
+        // The DFA's own checks miss some damage; the checksum does not.
+        if dsf.get("SUM")?.as_str()? != checksum(&dsf.get("SEARCH")?.data) {
+            return None;
+        }
         let kinds: Vec<TokenKind> = TokenKind::into_iter().collect();
         let engine = SearchEngine::from_dsf_with_kinds(&dsf, FORMAT, &kinds).ok()?;
         Some(Self { engine })
@@ -79,6 +83,11 @@ impl Lexer {
         self.engine
             .to_dsf(&mut dsf, FORMAT)
             .map_err(io::Error::other)?;
+        let sum = dsf
+            .get("SEARCH")
+            .map(|s| checksum(&s.data))
+            .unwrap_or_default();
+        dsf.set("SUM", sum);
         let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
         dsf.save_as(&temporary).map_err(io::Error::other)?;
         if let Err(error) = std::fs::rename(&temporary, path) {
@@ -107,10 +116,15 @@ fn key() -> String {
 
 /// `lexer-<FNV-1a hash of the key>.dsf`.
 fn file_name() -> String {
-    let hash = key().bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
-        (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3)
+    format!("lexer-{}.dsf", checksum(key().as_bytes()))
+}
+
+/// The 64-bit FNV-1a hash of `bytes`, in hexadecimal.
+fn checksum(bytes: &[u8]) -> String {
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ *byte as u64).wrapping_mul(0x0100_0000_01b3)
     });
-    format!("lexer-{hash:016x}.dsf")
+    format!("{hash:016x}")
 }
 
 #[cfg(test)]

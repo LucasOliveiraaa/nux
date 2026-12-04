@@ -187,6 +187,7 @@ mod tests {
             kind: SourceKind::Git("https://example.com/x.git".into()),
             tag: tag.map(Into::into),
             proxy: proxy.map(Into::into),
+            root: None,
         };
         assert_eq!(
             source_fingerprint(&source(None, None)),

@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::process::Command;
 
-use nux_eval::{Dependency, HostBinary, Library, Source, SourceKind, VersionDef};
+use nux_eval::{
+    BashCommand, Dependency, HostBinary, Library, Service, Source, SourceKind, VersionDef,
+};
 use nux_resolver::{Request, Resolver};
 
 use super::*;
@@ -19,13 +21,16 @@ fn temp(name: &str) -> PathBuf {
 struct Def {
     name: &'static str,
     version: &'static str,
-    commands: Vec<String>,
+    commands: Vec<BashCommand>,
     source: Option<Source>,
     deps: Vec<(&'static str, &'static str)>,
     bin: Option<&'static str>,
     bin_name: Option<&'static str>,
+    bin_script: Option<String>,
+    private_artifacts: Vec<&'static str>,
     libraries: Vec<Library>,
     host: Option<HostBinary>,
+    services: Vec<Service>,
 }
 
 fn def(name: &'static str, version: &'static str) -> Def {
@@ -37,14 +42,28 @@ fn def(name: &'static str, version: &'static str) -> Def {
         deps: Vec::new(),
         bin: None,
         bin_name: None,
+        bin_script: None,
+        private_artifacts: Vec::new(),
         libraries: Vec::new(),
         host: None,
+        services: Vec::new(),
     }
 }
 
 impl Def {
     fn cmd(mut self, command: &str) -> Self {
-        self.commands.push(command.to_string());
+        self.commands.push(BashCommand {
+            is_unsafe: false,
+            command: command.to_string(),
+        });
+        self
+    }
+    /// A command from an `unsafe bash` block.
+    fn unsafe_cmd(mut self, command: &str) -> Self {
+        self.commands.push(BashCommand {
+            is_unsafe: true,
+            command: command.to_string(),
+        });
         self
     }
     fn dep(mut self, name: &'static str, version: &'static str) -> Self {
@@ -64,6 +83,11 @@ impl Def {
             "mkdir -p $NUX_PREFIX/{dir} && printf '#!/bin/sh\\necho {name} {version}\\n' > $NUX_PREFIX/{bin} && chmod +x $NUX_PREFIX/{bin}"
         ));
         self.bin = Some(bin);
+        self
+    }
+    /// `private_artifact(path)`: the commands must create `path`.
+    fn private(mut self, path: &'static str) -> Self {
+        self.private_artifacts.push(path);
         self
     }
     /// Links the executable as `name` (`set_bin(..., name = ...)`).
@@ -92,6 +116,7 @@ impl Def {
             kind,
             tag: tag.map(Into::into),
             proxy: None,
+            root: None,
         });
         self
     }
@@ -115,20 +140,16 @@ fn resolve(
             .collect();
         let version = VersionDef {
             version: d.version.into(),
-            commands: d
-                .commands
-                .iter()
-                .map(|c| BashCommand {
-                    is_unsafe: false,
-                    command: c.clone(),
-                })
-                .collect(),
+            commands: d.commands,
             source: d.source,
             dependencies,
             bin: d.bin.map(Into::into),
             bin_name: d.bin_name.map(Into::into),
+            bin_script: d.bin_script.clone(),
+            private_artifacts: d.private_artifacts.iter().map(|p| p.to_string()).collect(),
             libraries: d.libraries,
             host: d.host,
+            services: d.services,
         };
         resolver.add_version(d.name.into(), version).unwrap();
     }
@@ -335,6 +356,77 @@ fn changed_definitions_invalidate_dependents() {
 }
 
 #[test]
+fn unsafe_commands_run_outside_the_sandbox() {
+    if let Err(reason) = nux_executor::Sandbox::available() {
+        eprintln!("skipping: sandboxes are not available here: {reason}");
+        return;
+    }
+    let home = temp("unsafe");
+    let outside = home.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let mut builder = Builder::new(home.join("nux")).with_sandbox(SandboxPolicy {
+        mode: SandboxMode::Required,
+        ..SandboxPolicy::default()
+    });
+
+    // A sandboxed command cannot write outside the package's directories...
+    let safe = outside.join("safe");
+    let defs = vec![def("boxed", "1").cmd(&format!("touch {}", safe.display()))];
+    let (_, _, result) = sync(&mut builder, defs, &[("boxed", "1")]);
+    assert!(matches!(result, Err(BuildError::Command(_))), "{result:?}");
+    assert!(!safe.exists());
+
+    // ...but an `unsafe bash` one can.
+    let marker = outside.join("unsafe");
+    let command = format!("touch {}", marker.display());
+    let defs = vec![def("free", "1").cmd("true").unsafe_cmd(&command)];
+    let (_, _, result) = sync(&mut builder, defs, &[("free", "1")]);
+    result.unwrap();
+    assert!(marker.is_file());
+}
+
+#[test]
+fn marking_commands_unsafe_changes_the_fingerprint() {
+    let home = temp("unsafe-fingerprint");
+    let mut builder = Builder::new(&home);
+    sync(&mut builder, vec![def("p", "1").cmd("true")], &[("p", "1")])
+        .2
+        .unwrap();
+    let (packages, ids) = resolve(vec![def("p", "1").unsafe_cmd("true")], &[("p", "1")]);
+    assert_eq!(names(builder.plan(packages, &ids).to_build()), ["p@1"]);
+}
+
+#[test]
+fn builds_find_every_command_of_their_dependencies() {
+    let home = temp("dependency-commands");
+    let mut builder = Builder::new(home.join("nux"));
+    let defs = vec![
+        // Linked as `tool2`, and with a second program `set_bin` doesn't name.
+        def("tool", "1")
+            .bin("bin/tool")
+            .named("tool2")
+            .cmd("printf '#!/bin/sh\\necho config\\n' > $NUX_PREFIX/bin/tool-config && chmod +x $NUX_PREFIX/bin/tool-config"),
+        // No `set_bin` at all.
+        def("helpers", "1").cmd(
+            "mkdir -p $NUX_PREFIX/bin && printf '#!/bin/sh\\necho helped\\n' > $NUX_PREFIX/bin/helper && chmod +x $NUX_PREFIX/bin/helper",
+        ),
+        def("app", "1")
+            .dep("tool", "1")
+            .dep("helpers", "1")
+            .cmd("tool2 > $NUX_PREFIX/out && tool-config >> $NUX_PREFIX/out && helper >> $NUX_PREFIX/out"),
+    ];
+    let (_, _, result) = sync(&mut builder, defs, &[("app", "1")]);
+    result.unwrap();
+    let paths = builder.workspace().package("app", "1");
+    assert_eq!(
+        std::fs::read_to_string(paths.install.join("out")).unwrap(),
+        "tool 1\nconfig\nhelped\n"
+    );
+    // The links were only for the build.
+    assert!(!paths.deps_bin.exists());
+}
+
+#[test]
 fn failed_build_is_not_marked_installed() {
     let home = temp("failure");
     let mut builder = Builder::new(&home);
@@ -406,6 +498,64 @@ fn missing_set_bin_target_fails_the_build() {
         .unwrap_err()
         .to_string();
     assert!(err.ends_with("is not executable"), "{err}");
+}
+
+#[test]
+fn private_artifacts_move_into_the_install_prefix() {
+    let home = temp("private");
+    let mut builder = Builder::new(&home);
+    // A program with files of its own, run by a wrapper sharing its name.
+    let app = || {
+        let mut app = def("app", "1")
+            .cmd("mkdir -p dist/share && echo hi > dist/share/greeting")
+            .cmd("printf '#!/bin/sh\\ncat \"$(dirname \"$0\")/share/greeting\"\\n' > dist/app && chmod +x dist/app")
+            .private("dist");
+        app.bin = Some(".nux/bin/app");
+        app.bin_name = Some("app");
+        app.bin_script = Some("exec \"$NUX_PREFIX/.nux/private/dist/app\" \"$@\"\n".into());
+        app
+    };
+    let (_, events, result) = sync(&mut builder, vec![app()], &[("app", "1")]);
+    result.unwrap();
+    assert_eq!(events, ["build app@1", "built app@1"]);
+    assert_eq!(run_bin(&builder, "app"), "hi");
+    let paths = builder.workspace().package("app", "1");
+    assert!(
+        paths
+            .install
+            .join(".nux/private/dist/share/greeting")
+            .is_file()
+    );
+    assert!(!paths.build.exists());
+    // Only the wrapper is a command.
+    let links: Vec<_> = std::fs::read_dir(builder.bin_path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(links, ["app"]);
+
+    // An installation without its artifact is rebuilt.
+    let (_, events, result) = sync(&mut builder, vec![app()], &[("app", "1")]);
+    result.unwrap();
+    assert_eq!(events, ["already-built app@1"]);
+    std::fs::remove_dir_all(paths.install.join(".nux/private/dist")).unwrap();
+    let (_, events, result) = sync(&mut builder, vec![app()], &[("app", "1")]);
+    result.unwrap();
+    assert_eq!(events, ["build app@1", "built app@1"]);
+
+    let missing = def("missing", "1").cmd("true").private("out/tool");
+    let err = sync(&mut builder, vec![missing], &[("missing", "1")])
+        .2
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with(
+            "missing 1 declares `private_artifact(\"out/tool\")`, but the build left nothing at `out/tool` in its build directory"
+        ),
+        "{err}"
+    );
+    let paths = builder.workspace().package("missing", "1");
+    assert!(!paths.install.exists());
 }
 
 #[test]

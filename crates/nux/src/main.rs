@@ -13,7 +13,7 @@ mod ui;
 mod tests;
 
 use cli::Command;
-use commands::{clean, init, install, purge, remove, reset, status, sync};
+use commands::{clean, init, install, purge, remove, reset, status, svc, sync};
 use config::Config;
 use nux_build::Workspace;
 use nux_eval::Host;
@@ -48,8 +48,11 @@ fn main() -> ExitCode {
 /// Runs `command`; `Ok(false)` means the user declined to continue.
 fn run(command: Command) -> Result<bool, String> {
     let term = Term::stdout();
-    // What Nux built itself is not the host's.
-    let host = |workspace: &Workspace| Host::from_env(vec![workspace.home().to_path_buf()]);
+    // What Nux built itself is not the host's; `private_artifact` returns
+    // paths in the workspace's packages.
+    let host = |workspace: &Workspace| {
+        Host::from_env(vec![workspace.home().to_path_buf()]).installing_to(workspace.packages_dir())
+    };
     let sync_io = |config: Config| -> Result<_, String> {
         let workspace = config.workspace()?;
         Ok(sync::Io {
@@ -71,6 +74,7 @@ fn run(command: Command) -> Result<bool, String> {
         Command::Sync {
             environment,
             yes,
+            allow_unsafe,
             locked,
             wait,
         } => {
@@ -79,17 +83,19 @@ fn run(command: Command) -> Result<bool, String> {
                 &sync::Options {
                     environment,
                     yes,
+                    allow_unsafe,
                     locked,
                     wait,
                 },
                 io,
             )
-            .map(|o| o != sync::Outcome::Cancelled)
+            .map(|outcome| after_sync(outcome, term))
         }
         Command::Install {
             packages,
             environment,
             yes,
+            allow_unsafe,
             wait,
         } => {
             let io = sync_io(Config::from_env()?)?;
@@ -98,16 +104,18 @@ fn run(command: Command) -> Result<bool, String> {
                     packages,
                     environment,
                     yes,
+                    allow_unsafe,
                     wait,
                 },
                 io,
             )
-            .map(|o| o != sync::Outcome::Cancelled)
+            .map(|outcome| after_sync(outcome, term))
         }
         Command::Remove {
             packages,
             environment,
             yes,
+            allow_unsafe,
             wait,
         } => {
             let io = sync_io(Config::from_env()?)?;
@@ -116,11 +124,12 @@ fn run(command: Command) -> Result<bool, String> {
                     packages,
                     environment,
                     yes,
+                    allow_unsafe,
                     wait,
                 },
                 io,
             )
-            .map(|o| o != sync::Outcome::Cancelled)
+            .map(|outcome| after_sync(outcome, term))
         }
         Command::Status { environment } => {
             let config = Config::from_env()?;
@@ -193,5 +202,28 @@ fn run(command: Command) -> Result<bool, String> {
             )
             .map(|o| o != reset::Outcome::Cancelled)
         }
+        Command::Svc(command) => {
+            let config = Config::from_env()?;
+            let workspace = config.workspace()?;
+            let config_dir = config.dir.clone().ok_or(
+                "cannot locate Nux's configuration directory: none of NUX_CONFIG_DIR, XDG_CONFIG_HOME or HOME is set",
+            )?;
+            let paths = nuxserviced::Paths {
+                config_dir,
+                workspace: workspace.home().to_path_buf(),
+                socket: nux_serviced_proto::socket_path(),
+            };
+            svc::run(&command, &paths, &mut ui::Stdout, term)
+        }
     }
+}
+
+/// After a sync went ahead, a running nux-serviced picks up the services
+/// of the environment. Returns whether the sync went ahead.
+fn after_sync(outcome: sync::Outcome, term: Term) -> bool {
+    if outcome == sync::Outcome::Cancelled {
+        return false;
+    }
+    svc::notify_sync(&mut ui::Stdout, term);
+    true
 }

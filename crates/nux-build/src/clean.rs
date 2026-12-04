@@ -107,6 +107,7 @@ impl Workspace {
             for (kind, path) in [
                 (CleanKind::IncompleteDownload, paths.root.join("source.tmp")),
                 (CleanKind::BuildDirectory, paths.build.clone()),
+                (CleanKind::BuildDirectory, paths.deps_bin.clone()),
                 (CleanKind::BuildLog, paths.log.clone()),
                 (
                     CleanKind::TemporaryFile,

@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use crate::build_systems::{BuildSystem, Common, assignment};
 use crate::evaluator::{Evaluator, ParsedFuncArg};
 use crate::{
-    BashCommand, Dependency, EvalError, HostBinary, Library, Result, Source, SourceKind, Value,
-    ValueType, VersionDef,
+    BashCommand, Dependency, EvalError, HostBinary, Library, Result, Service, Source, SourceKind,
+    Value, ValueType, VersionDef,
 };
 
 impl Evaluator<'_> {
@@ -74,6 +74,13 @@ impl Evaluator<'_> {
                         call_span,
                     ));
                 }
+                if let SourceKind::Local(path) = &kind {
+                    relative_path("source", "local", path, call_span)?;
+                    if self.recipe_dir.is_some() {
+                        self.recipe_file("source", path, call_span)?;
+                    }
+                }
+                let root = self.recipe_dir.clone();
                 let current = self.context.current_version("`source`", call_span)?;
                 if current.source.is_some() {
                     return Err(EvalError::new("source is already set", call_span));
@@ -82,30 +89,54 @@ impl Evaluator<'_> {
                     kind,
                     tag: tag.map(|t| t.to_string()),
                     proxy: proxy.map(|p| p.to_string()),
+                    root,
                 });
                 Ok(Value::Null)
             }
             "set_bin" => {
-                let [path, name] = resolve_function_args(
+                let [path, name, script] = resolve_function_args(
                     callee,
                     call_span,
                     args,
                     &[
-                        Param::required("path", ValueType::String),
+                        Param::optional("path", ValueType::String),
                         Param::optional("name", ValueType::String),
+                        Param::optional("script", ValueType::String),
                     ],
                 )?;
-                let path = prefix_path("set_bin", path.unwrap().to_string(), call_span)?;
                 let name = name.map(|n| n.to_string());
                 if let Some(name) = &name {
                     link_name(name, call_span)?;
                 }
+                let (path, script) = match (path, script) {
+                    (Some(path), None) => {
+                        (prefix_path("set_bin", path.to_string(), call_span)?, None)
+                    }
+                    (None, Some(script)) => {
+                        // Written apart from what the build installs, so a
+                        // wrapper can share its program's name.
+                        let Some(name) = &name else {
+                            return Err(EvalError::new(
+                                "`set_bin(script = ...)` needs a `name` for the command",
+                                call_span,
+                            ));
+                        };
+                        (format!("{SCRIPT_DIR}/{name}"), Some(script.to_string()))
+                    }
+                    _ => {
+                        return Err(EvalError::new(
+                            "`set_bin` takes exactly one of `path` or `script`",
+                            call_span,
+                        ));
+                    }
+                };
                 let current = self.context.current_version("`set_bin`", call_span)?;
                 if current.bin.is_some() {
                     return Err(EvalError::new("bin is already set", call_span));
                 }
                 current.bin = Some(path);
                 current.bin_name = name;
+                current.bin_script = script;
                 Ok(Value::Null)
             }
             "export_lib" => {
@@ -147,6 +178,151 @@ impl Evaluator<'_> {
                 }
                 current.libraries.push(Library { name, lib, include });
                 Ok(Value::Null)
+            }
+            "service" => {
+                let [
+                    name,
+                    exec,
+                    description,
+                    env,
+                    requires,
+                    after,
+                    autostart,
+                    restart,
+                ] = resolve_function_args(
+                    callee,
+                    call_span,
+                    args,
+                    &[
+                        Param::required("name", ValueType::String),
+                        Param::required("exec", ValueType::String),
+                        Param::optional("description", ValueType::String),
+                        Param::optional("env", ValueType::List),
+                        Param::optional("requires", ValueType::List),
+                        Param::optional("after", ValueType::List),
+                        Param::optional("autostart", ValueType::Boolean),
+                        Param::optional("restart", ValueType::String),
+                    ],
+                )?;
+                let name = name.unwrap().to_string();
+                service_name(&name, call_span)?;
+                let exec = exec.unwrap().to_string();
+                if exec.trim().is_empty() {
+                    return Err(EvalError::new(
+                        "`service` needs a command in `exec`",
+                        call_span,
+                    ));
+                }
+                let env = string_list(env, "env", callee, call_span)?
+                    .into_iter()
+                    .map(|pair| match pair.split_once('=') {
+                        Some((key, value))
+                            if !key.is_empty() && !key.contains(char::is_whitespace) =>
+                        {
+                            Ok((key.to_string(), value.to_string()))
+                        }
+                        _ => Err(EvalError::new(
+                            format!(
+                                "`env` of `service` expects `NAME=value` strings, found `{pair}`"
+                            ),
+                            call_span,
+                        )),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let requires = string_list(requires, "requires", callee, call_span)?;
+                let after = string_list(after, "after", callee, call_span)?;
+                for other in requires.iter().chain(&after) {
+                    service_name(other, call_span)?;
+                    if *other == name {
+                        return Err(EvalError::new(
+                            format!("service `{name}` cannot depend on itself"),
+                            call_span,
+                        ));
+                    }
+                }
+                let restart = restart.map_or("on-failure".into(), |r| r.to_string());
+                if !matches!(restart.as_str(), "never" | "on-failure" | "always") {
+                    return Err(EvalError::new(
+                        format!(
+                            "invalid restart policy `{restart}`; must be `never`, `on-failure` or `always`"
+                        ),
+                        call_span,
+                    ));
+                }
+                let autostart = matches!(autostart, Some(Value::Boolean(true)));
+                let current = self.context.current_version("`service`", call_span)?;
+                if current.services.iter().any(|s| s.name == name) {
+                    return Err(EvalError::new(
+                        format!("service `{name}` is already declared"),
+                        call_span,
+                    ));
+                }
+                current.services.push(Service {
+                    name,
+                    exec,
+                    description: description.map(|d| d.to_string()),
+                    env,
+                    requires,
+                    after,
+                    autostart,
+                    restart,
+                });
+                Ok(Value::Null)
+            }
+            "private_artifact" => {
+                let [path] = resolve_function_args(
+                    callee,
+                    call_span,
+                    args,
+                    &[Param::required("path", ValueType::String)],
+                )?;
+                let path = build_path(&path.unwrap().to_string(), call_span)?;
+                let version = self
+                    .context
+                    .current_version("`private_artifact`", call_span)?
+                    .version
+                    .clone();
+                let prefix = self.host.install_prefix(&self.program, &version);
+                let current = self
+                    .context
+                    .current_version("`private_artifact`", call_span)?;
+                let overlapping = current.private_artifacts.iter().find(|other| {
+                    let (a, b) = (
+                        std::path::Path::new(other.as_str()),
+                        std::path::Path::new(&path),
+                    );
+                    a.starts_with(b) || b.starts_with(a)
+                });
+                if let Some(other) = overlapping {
+                    let message = if *other == path {
+                        format!("`{path}` is already a private artifact")
+                    } else {
+                        format!("`{path}` overlaps the private artifact `{other}`")
+                    };
+                    return Err(EvalError::new(message, call_span));
+                }
+                current.private_artifacts.push(path.clone());
+                Ok(Value::String(match prefix {
+                    Some(prefix) => prefix.join(PRIVATE_DIR).join(&path).display().to_string(),
+                    None => format!("$NUX_PREFIX/{PRIVATE_DIR}/{path}"),
+                }))
+            }
+            "read_file" => {
+                let [path] = resolve_function_args(
+                    callee,
+                    call_span,
+                    args,
+                    &[Param::required("path", ValueType::String)],
+                )?;
+                let path = path.unwrap().to_string();
+                relative_path("read_file", "path", &path, call_span)?;
+                let file = self.recipe_file("read_file", &path, call_span)?;
+                if !file.is_file() {
+                    return Err(EvalError::new(format!("`{path}` is not a file"), call_span));
+                }
+                let text = std::fs::read_to_string(&file)
+                    .map_err(|e| EvalError::new(format!("cannot read `{path}`: {e}"), call_span))?;
+                Ok(Value::String(text))
             }
             "host_bin" => {
                 let [name] = resolve_function_args(
@@ -558,6 +734,87 @@ pub(crate) fn resolve_args(
     Ok(resolved)
 }
 
+impl Evaluator<'_> {
+    /// `path` in the recipe's directory: it must exist there, and must not
+    /// lead outside it, even through symbolic links.
+    pub(crate) fn recipe_file(
+        &self,
+        function: &str,
+        path: &str,
+        span: Span,
+    ) -> Result<std::path::PathBuf> {
+        let Some(dir) = &self.recipe_dir else {
+            return Err(EvalError::new(
+                format!("`{function}` reads files next to a recipe file, and this recipe has none"),
+                span,
+            ));
+        };
+        let dir = std::fs::canonicalize(dir).map_err(|e| {
+            EvalError::new(format!("cannot read the recipe's directory: {e}"), span)
+        })?;
+        let file = std::fs::canonicalize(dir.join(path)).map_err(|_| {
+            EvalError::new(
+                format!(
+                    "`{path}` does not exist next to the recipe (in `{}`)",
+                    dir.display()
+                ),
+                span,
+            )
+        })?;
+        if !file.starts_with(&dir) {
+            return Err(EvalError::new(
+                format!("`{path}` leads outside the recipe's directory"),
+                span,
+            ));
+        }
+        Ok(file)
+    }
+}
+
+/// Checks that `path`, an argument of `function`, is relative and stays
+/// below the directory it is relative to.
+fn relative_path(function: &str, param: &str, path: &str, span: Span) -> Result<()> {
+    let escapes = std::path::Path::new(path).components().any(|c| {
+        !matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    });
+    if path.is_empty() || escapes {
+        return Err(EvalError::new(
+            format!(
+                "`{param}` of `{function}` must be a path inside the recipe's directory, found `{path}`"
+            ),
+            span,
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that `path`, a `private_artifact` argument, is relative and
+/// stays below the build directory; returns it without `.` components or
+/// trailing slashes, as it will be under the private directory.
+fn build_path(path: &str, span: Span) -> Result<String> {
+    let mut parts = Vec::new();
+    for component in std::path::Path::new(path).components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part.to_string_lossy()),
+            std::path::Component::CurDir => {}
+            _ => {
+                parts.clear();
+                break;
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(EvalError::new(
+            format!("`private_artifact` expects a path inside the build directory, found `{path}`"),
+            span,
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
 /// Checks that `path` stays inside the install prefix.
 fn prefix_path(function: &str, path: String, span: Span) -> Result<String> {
     let escapes = std::path::Path::new(&path).components().any(|c| {
@@ -573,6 +830,31 @@ fn prefix_path(function: &str, path: String, span: Span) -> Result<String> {
         ));
     }
     Ok(path)
+}
+
+/// Where `set_bin(script = ...)` scripts go, in the install prefix.
+pub const SCRIPT_DIR: &str = ".nux/bin";
+
+/// Where `private_artifact` moves its artifacts, in the install prefix.
+pub const PRIVATE_DIR: &str = ".nux/private";
+
+/// Checks a service name: what `nux svc` and service files call it.
+fn service_name(name: &str, span: Span) -> std::result::Result<(), EvalError> {
+    let valid = !name.is_empty()
+        && !name.starts_with(['.', '-'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'));
+    if valid {
+        Ok(())
+    } else {
+        Err(EvalError::new(
+            format!(
+                "invalid service name `{name}`: use letters, digits, `-`, `_`, `.` and `@`, not starting with `.` or `-`"
+            ),
+            span,
+        ))
+    }
 }
 
 /// Checks a `set_bin` link name: one file name in `bin/`, which Nux must be

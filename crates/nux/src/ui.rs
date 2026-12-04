@@ -23,7 +23,7 @@ impl Write for Stdout {
     }
 }
 
-/// The `Nux v0.2.1` banner every command starts with.
+/// The `Nux v<version>` banner every command starts with.
 pub fn write_header(out: &mut impl Write, term: Term) -> std::io::Result<()> {
     writeln!(
         out,
@@ -36,6 +36,29 @@ pub fn write_header(out: &mut impl Write, term: Term) -> std::io::Result<()> {
 }
 
 /// Asks `Continue? [Y/n]`; an empty answer means yes.
+/// Asks before running commands outside the sandbox: unlike [`confirm`],
+/// only a typed `yes` agrees, so a stray Enter cannot.
+pub fn confirm_unsafe(out: &mut impl Write, input: &mut impl BufRead) -> Result<bool, String> {
+    let w = |e: std::io::Error| format!("cannot write output: {e}");
+    write!(
+        out,
+        "\nRun these commands outside the sandbox? Type `yes` to agree: "
+    )
+    .map_err(w)?;
+    out.flush().map_err(w)?;
+    let mut answer = String::new();
+    let read = input
+        .read_line(&mut answer)
+        .map_err(|e| format!("cannot read the answer: {e}"))?;
+    if read == 0 {
+        return Err(
+            "no answer to the confirmation prompt; pass `--yes --allow-unsafe` to sync without asking"
+                .into(),
+        );
+    }
+    Ok(answer.trim().eq_ignore_ascii_case("yes"))
+}
+
 pub fn confirm(out: &mut impl Write, input: &mut impl BufRead) -> Result<bool, String> {
     let w = |e: std::io::Error| format!("cannot write output: {e}");
     loop {
