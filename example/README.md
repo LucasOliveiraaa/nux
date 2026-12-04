@@ -1,6 +1,6 @@
 # Examples
 
-Ready-to-run environments, one for each part of [the lessons](../docs/README.md).
+Ready-to-run environments, one for each part of [the lessons](../docs/src/introduction.md).
 Run them from the root of the Nux repository:
 
 ```sh
@@ -10,11 +10,11 @@ nux sync -e example/hello       # build it
 
 | Environment | Shows | Lesson |
 | --- | --- | --- |
-| [hello](hello/Nux.toml) | A recipe for a program next to the environment. Nothing to download, builds offline in a second. | [4](../docs/04-your-first-recipe.md) |
-| [cli-tools](cli-tools/Nux.toml) | Everyday tools (`jq`, `ripgrep`) from shared recipes, with version requirements. | [2](../docs/02-installing-packages.md), [3](../docs/03-project-environments.md) |
-| [lua/current](lua/current/Nux.toml), [lua/legacy](lua/legacy/Nux.toml) | Two environments needing different Lua releases. Each release is linked under its own name (`lua5.4`, `lua5.3`). | [5](../docs/05-packaging-real-software.md) |
-| [json-tools](json-tools/Nux.toml) | A program linked against a library (cJSON), which also runs Lua while it builds. | [6](../docs/06-dependencies-and-libraries.md) |
-| [host-tools](host-tools/Nux.toml) | Reusing the machine's Python, and recipes that query the machine. | [7](../docs/07-using-the-host.md) |
+| [hello](hello/Nux.toml) | A recipe in its own folder, with the source of its program. Nothing to download, builds offline in a second. | [4](../docs/src/lessons/04-your-first-recipe.md) |
+| [cli-tools](cli-tools/Nux.toml) | Everyday tools (`jq`, `ripgrep`) from shared recipes, with version requirements. | [2](../docs/src/lessons/02-installing-packages.md), [3](../docs/src/lessons/03-project-environments.md) |
+| [lua/current](lua/current/Nux.toml), [lua/legacy](lua/legacy/Nux.toml) | Two environments needing different Lua releases. Each release is linked under its own name (`lua5.4`, `lua5.3`). | [5](../docs/src/lessons/05-packaging-real-software.md) |
+| [json-tools](json-tools/Nux.toml) | A program linked against a library (cJSON), which also runs Lua while it builds. | [6](../docs/src/lessons/06-dependencies-and-libraries.md) |
+| [host-tools](host-tools/Nux.toml) | Reusing the machine's Python, and recipes that query the machine. | [7](../docs/src/lessons/07-using-the-host.md) |
 
 ## The shared recipes
 

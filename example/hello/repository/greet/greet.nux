@@ -1,7 +1,7 @@
-// Builds src/greet/greet.c with the C compiler.
+// Builds src/greet.c, next to this recipe, with the C compiler.
 program greet {
     version("1.0.0");
-    source(local = "src/greet");
+    source(local = "src");
 
     bash {
         mkdir -p $NUX_PREFIX/bin

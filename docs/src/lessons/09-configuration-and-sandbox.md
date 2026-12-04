@@ -73,6 +73,89 @@ is on your `PATH`.
 Most recipes never notice the sandbox. When one does, the build fails with
 `Read-only file system` or a missing file. Lesson 10 explains what to do.
 
+### Commands outside the sandbox: `unsafe bash`
+
+Now and then a recipe really needs to reach outside: link a configuration
+file into your home, or use a file the sandbox hides. For that, a recipe
+can mark commands `unsafe`. Try it in a scratch environment:
+
+```sh
+nux init unsafe-demo && cd unsafe-demo
+```
+
+Add `repository/dotfiles.nux`:
+
+```nux
+program dotfiles {
+    version("1.0.0");
+
+    bash {
+        mkdir -p $NUX_PREFIX/share
+        echo "set number" > $NUX_PREFIX/share/demo.vimrc
+    }
+
+    unsafe bash {
+        ln -sfn $NUX_PREFIX/share/demo.vimrc $HOME/.nux-demo.vimrc
+    }
+}
+```
+
+and request it in `Nux.toml`, under `[packages]`:
+
+```toml
+dotfiles = "latest"
+```
+
+`unsafe bash` works like `bash`: one command per line, `\` to continue a
+line, the same variables. But its commands run directly on your machine,
+with your permissions, and none of the protections above. So Nux shows them
+to you before building, and asks separately:
+
+```sh
+nux sync
+```
+
+```
+The following packages will be built:
+  dotfiles 1.0.0
+  hello    1.0.0
+...
+warning: the following commands are marked `unsafe` and will run on your machine WITHOUT the sandbox's protections:
+  dotfiles:
+    $ ln -sfn $NUX_PREFIX/share/demo.vimrc $HOME/.nux-demo.vimrc
+
+Continue? [Y/n] y
+
+Run these commands outside the sandbox? Type `yes` to agree:
+```
+
+Read the commands, then type `yes` in full. Pressing Enter alone, or
+anything else, cancels: nothing is built or changed. After agreeing:
+
+```sh
+ls -l ~/.nux-demo.vimrc
+```
+
+```
+lrwxrwxrwx ... /home/you/.nux-demo.vimrc -> /home/you/.nux/packages/dotfiles/1.0.0/install/share/demo.vimrc
+```
+
+A few things to know:
+
+- **`-y` does not answer this question.** `nux sync -y` with unsafe
+  commands to run fails before building anything. Once you have read them,
+  add `--allow-unsafe`: `nux sync -y --allow-unsafe`.
+- **Nux asks when it builds.** Once `dotfiles` is installed, later syncs
+  don't ask again, until something makes it rebuild.
+- **The build log marks them**, with `(unsafe, not sandboxed)`.
+- **Prefer `bash`.** Most builds that fail in the sandbox only install to a
+  fixed path; pointing them at `$NUX_PREFIX` is the real fix (lesson 10).
+  Keep unsafe blocks small, and read them in recipes you didn't write.
+
+Clean up with `rm ~/.nux-demo.vimrc`. The
+[`bash` reference](../reference/functions/bash.md#unsafe-bash) has the
+details.
+
 ### Sandbox settings
 
 - **`mode`**:
@@ -96,6 +179,8 @@ Most recipes never notice the sandbox. When one does, the build fails with
 - **`NUX_HOME`** moves the workspace for one command.
 - Builds run in a **sandbox**: the system is read-only, your home is hidden,
   and only the package's own directories are writable.
+- **`unsafe bash { ... }`** runs commands outside the sandbox, only after you
+  type `yes` (or pass `--allow-unsafe`).
 - **`[sandbox]`** settings control the sandbox: `mode`, `network` and
   `shared_caches`.
 

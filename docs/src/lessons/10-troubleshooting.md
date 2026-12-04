@@ -41,8 +41,62 @@ their build directory:
 
 If a build looks for a file in your home (a config file, a credential), it
 won't find it: the sandbox hides your home. Pass what it needs explicitly in
-the recipe. As a last resort, `mode = "off"` under `[sandbox]` in
-`config.toml` disables the sandbox (lesson 9).
+the recipe.
+
+When one step genuinely has to act on your machine (link a file into your
+home, say), put just that step in an
+[`unsafe bash`](../reference/functions/bash.md#unsafe-bash) block: it runs
+outside the sandbox once you agree (lesson 9). As a last resort,
+`mode = "off"` under `[sandbox]` in `config.toml` disables the sandbox for
+every build.
+
+## `command not found` for a dependency's program
+
+```
+sh: 1: protoc: not found
+```
+
+A build can only run programs of packages it depends on. Check that the
+recipe declares the package with `add_dependency`: requesting it in the
+same environment is not enough, since Nux may build it later, or at the
+same time.
+
+Declared dependencies' commands are on the `PATH` under the name they get
+in `~/.nux/bin` (the `name` of `set_bin`), along with everything in their
+`bin/`. A program installed elsewhere in the dependency (`sbin/`,
+`libexec/`) needs its full path: `$NUX_DEP_<NAME>/sbin/tool`.
+
+## `... does not exist next to the recipe`
+
+```
+error: `src/greet` does not exist next to the recipe (in `/home/you/tools/repository`)
+```
+
+`source(local = ...)` and `read_file` only use files in the recipe's own
+folder. Move the files there, best with the recipe in a folder of its own
+(lesson 4), and give the path relative to that folder. Recipes written for
+earlier versions of Nux, whose local sources were relative to `Nux.toml`,
+need this change.
+
+## `... has no closing ...` in a bash block
+
+```
+error: `if` has no closing `fi`
+```
+
+Nux reads `bash` blocks with the shell's grammar, and found a quote, a
+here-document or a compound command (`if`, `case`, `for`/`while`, `{`, `(`)
+that doesn't end inside the block. The error points at where it starts.
+
+## `some packages request commands to run outside the sandbox`
+
+```
+error: some packages request commands to run outside the sandbox; review them and pass `--allow-unsafe` to run them
+```
+
+A package about to be built has `unsafe bash` commands, and `-y` doesn't
+agree to those. Run `nux sync` without `-y` to read them and type `yes`, or
+add `--allow-unsafe` once you have read them (lesson 9).
 
 ## `package ... is not defined`
 
@@ -141,3 +195,6 @@ change. Bump the version in the recipe (lesson 4).
 - Build logs are in `~/.nux/packages/<name>/<version>/build.log`.
 - When the workspace is in a state you don't understand, `nux reset` starts
   over without losing your environments (lesson 8).
+
+Next: [Running services](11-running-services.md), to keep servers and
+daemons running.

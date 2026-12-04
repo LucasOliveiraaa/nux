@@ -77,8 +77,9 @@ make(dir = "src");                                   // project in a subdirector
 ```
 
 And some of their own: `build_type` for CMake and Meson, `features` for
-Cargo, `targets` for Make, and so on. The [cheat sheet](cheatsheet.md) lists
-them all.
+Cargo, `targets` for Make, and so on. The
+[build-system reference](../reference/build-systems/README.md) has a page
+for each helper, with the exact commands it runs.
 
 Every helper builds with `$NUX_JOBS` parallel jobs: Nux sets it to the number
 of CPUs.
