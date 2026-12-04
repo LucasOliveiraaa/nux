@@ -2,7 +2,7 @@
 #
 # nux installer
 #
-#   curl -fsSL https://github.com/LucasOliveiraaa/nux/releases/download/v0.2.1/install.sh | bash
+#   curl -fsSL https://github.com/LucasOliveiraaa/nux/releases/download/v0.3.0/install.sh | bash
 #   curl -fsSL .../install.sh | bash -s -- --global --yes
 #
 # Run with --help for all options.
