@@ -26,6 +26,8 @@ pub enum TokenKind {
     Dot,
 
     Str,
+    /// `"""..."""`: a multi-line string.
+    TextBlock,
     Num,
 
     Le,
@@ -92,6 +94,7 @@ impl TokenKind {
             Semi,
             Comma,
             Dot,
+            TextBlock,
             Str,
             Num,
             Le,
@@ -117,6 +120,7 @@ impl TokenKind {
             While,
             Return,
             Program,
+            Unsafe,
             Bash,
             True,
             False,
@@ -144,6 +148,7 @@ impl TokenKind {
             Self::Comma => r",",
             Self::Dot => r"\.",
             Self::Str => r#""([^"\\]|\\.)*""#,
+            Self::TextBlock => r#""""([^"]|"[^"]|""[^"])*""""#,
             // ASCII only: Unicode `\d` would accept digits `f64` cannot parse.
             Self::Num => r"[0-9]+(\.[0-9]+)?",
             Self::Le => r"<=",
@@ -200,6 +205,7 @@ impl From<TokenKind> for String {
             TokenKind::Dot => ".".to_string(),
 
             TokenKind::Str => "string literal".to_string(),
+            TokenKind::TextBlock => "text block".to_string(),
             TokenKind::Num => "number literal".to_string(),
 
             TokenKind::Le => "<=".to_string(),

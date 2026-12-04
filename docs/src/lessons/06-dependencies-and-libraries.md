@@ -35,7 +35,7 @@ A library has no command, so there is no `set_bin`.
 ## Depend on it
 
 Now a program that pretty-prints JSON with cJSON. It also uses Lua while it
-builds, to generate a header. Put the C file in `src/pretty/pretty.c`:
+builds, to generate a header. Put the C file in `repository/pretty/src/pretty.c`:
 
 ```c
 #include <stdio.h>
@@ -61,12 +61,12 @@ int main(void) {
 }
 ```
 
-And the recipe, `repository/pretty.nux`:
+And the recipe next to it, `repository/pretty/pretty.nux`:
 
 ```nux
 program pretty {
     version("1.0.0");
-    source(local = "src/pretty");
+    source(local = "src");
     add_dependency(cjson, "^1.7");
     add_dependency(lua, "^5.3");
 
@@ -115,7 +115,10 @@ While `pretty` builds, Nux sets up its environment so that its dependencies
 are easy to use:
 
 - **Their programs are on the `PATH`.** That is why `lua` just works in the
-  `bash` block.
+  `bash` block. Each dependency's command is there under the name it will
+  have in `~/.nux/bin` (so `lua5.4`, if its recipe says
+  `set_bin("bin/lua", name = "lua5.4")`), along with every other program it
+  installs in its `bin/`, even before Nux links anything in `~/.nux/bin`.
 - **Their libraries are found by the compiler.** `CPATH` and `CPPFLAGS` point
   at their headers. `LIBRARY_PATH` and `LDFLAGS` point at their libraries.
 - **Build tools find them too.** CMake's `find_package` (through
@@ -128,7 +131,10 @@ are easy to use:
   cmake(options = ["-DCJSON_ROOT=$NUX_DEP_CJSON"]);
   ```
 
-This includes dependencies of dependencies.
+This includes dependencies of dependencies. It does *not* include packages
+you didn't declare with `add_dependency`, even when the environment requests
+them too: Nux may build them later, or at the same time. Declare what a
+build uses.
 
 When you write compiler commands yourself, pass `$LDFLAGS`. It also sets an
 *rpath*, so the installed program finds the library on its own, with no

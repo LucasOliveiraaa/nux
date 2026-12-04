@@ -1,0 +1,10 @@
+[book]
+title = "The Nux Book"
+authors = ["Lucas de Oliveira"]
+description = "Build software from source into your home directory: lessons and reference."
+language = "en"
+src = "src"
+
+[output.html]
+git-repository-url = "https://github.com/LucasOliveiraaa/nux"
+edit-url-template = "https://github.com/LucasOliveiraaa/nux/edit/main/docs/{path}"

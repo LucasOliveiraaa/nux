@@ -50,8 +50,10 @@ pub enum StatementKind {
         condition: Expr,
         body: Block,
     },
-    /// The commands inside a `bash { ... }` block; the span includes the braces.
+    /// The commands inside a `bash { ... }` block; the span includes the braces
+    /// (and the `unsafe` keyword, if any).
     Bash {
+        /// `unsafe bash { ... }`: the commands run outside the build sandbox.
         is_unsafe: bool,
         commands: Vec<String>,
     },
@@ -69,6 +71,9 @@ pub struct Expr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Literal {
     String(String),
+    /// A `"""` text block, dedented. Unknown `${name}`s are left as they
+    /// are, for the shell scripts and files such blocks usually hold.
+    Text(String),
     Number(f64),
     Boolean(bool),
 }

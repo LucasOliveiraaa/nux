@@ -7,7 +7,7 @@ use nux_executor::Executor;
 use nux_lexer::{LexError, Lexer, SourceArena, Span, render_diagnostic};
 use nux_parser::ParseError;
 
-use crate::{EvalError, EvalResult, Host, eval_program_with_host};
+use crate::{EvalError, EvalResult, Host, eval_program_in};
 
 /// Any error produced while loading a file.
 #[derive(Debug)]
@@ -126,5 +126,9 @@ pub fn load_file_with_host(
 
     let tokens = shared_lexer()?.lex(file)?;
     let program = nux_parser::parse(&tokens)?;
-    Ok(eval_program_with_host(&program, executor, host)?)
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(eval_program_in(&program, executor, host, Some(dir))?)
 }

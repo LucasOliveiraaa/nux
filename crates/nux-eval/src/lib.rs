@@ -15,6 +15,7 @@ mod host;
 mod loader;
 mod value;
 
+pub use builtins::{PRIVATE_DIR, SCRIPT_DIR};
 pub use host::Host;
 pub use loader::{LoadError, load_file, load_file_with_host};
 pub use value::{Value, ValueType};
@@ -27,6 +28,10 @@ pub struct Source {
     /// The git tag to check out; only valid with `SourceKind::Git`.
     pub tag: Option<String>,
     pub proxy: Option<String>,
+    /// The directory of the recipe declaring it, which `local` paths are
+    /// relative to. `None` for recipes evaluated from memory: their `local`
+    /// paths are relative to the environment.
+    pub root: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,11 +66,19 @@ pub struct VersionDef {
     /// The name of its link in `bin/`, when `set_bin` gives one; otherwise
     /// the executable's file name.
     pub bin_name: Option<String>,
+    /// `set_bin(script = ...)`: the shell script Nux writes as `bin`, in
+    /// [`SCRIPT_DIR`].
+    pub bin_script: Option<String>,
+    /// `private_artifact` paths, relative to the build directory: moved to
+    /// the same path in [`PRIVATE_DIR`] once the build commands ran.
+    pub private_artifacts: Vec<String>,
     /// Libraries registered by `export_lib`, in declaration order.
     pub libraries: Vec<Library>,
     /// Set by `use_host`: the host already provides this version, so it is
     /// never downloaded or built.
     pub host: Option<HostBinary>,
+    /// Services registered by `service`, in declaration order.
+    pub services: Vec<Service>,
 }
 
 impl VersionDef {
@@ -77,8 +90,11 @@ impl VersionDef {
             dependencies: HashSet::new(),
             bin: None,
             bin_name: None,
+            bin_script: None,
+            private_artifacts: Vec::new(),
             libraries: Vec::new(),
             host: None,
+            services: Vec::new(),
         }
     }
 }
@@ -93,6 +109,30 @@ pub struct Library {
     pub lib: String,
     /// Header directory relative to the install prefix, if any.
     pub include: Option<String>,
+}
+
+/// A long-running program a package provides, registered by `service(...)`
+/// and managed by `nux-serviced` once the package is installed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Service {
+    /// Unique among the services of every environment; `nux svc` uses it.
+    pub name: String,
+    /// A shell command, run with `sh -c` from the install prefix, with
+    /// `$NUX_PREFIX` set to it.
+    pub exec: String,
+    pub description: Option<String>,
+    /// Extra environment variables, from `NAME=value` strings.
+    pub env: Vec<(String, String)>,
+    /// Services that must be running before this one starts; stopping one
+    /// of them stops this one too.
+    pub requires: Vec<String>,
+    /// Services that start before this one when both are starting, without
+    /// requiring them.
+    pub after: Vec<String>,
+    /// Whether `nux-serviced` starts it when it starts.
+    pub autostart: bool,
+    /// `"never"`, `"on-failure"` or `"always"`.
+    pub restart: String,
 }
 
 /// An executable found on the host machine.
@@ -163,7 +203,21 @@ pub fn eval_program_with_host(
     executor: &mut Executor,
     host: &Host,
 ) -> std::result::Result<EvalResult, EvalError> {
-    Evaluator::new(executor, host).eval_program(program)
+    eval_program_in(program, executor, host, None)
+}
+
+/// Evaluates the program of a recipe file in `recipe_dir`: `read_file` and
+/// `source(local = ...)` reach the files in that directory, and only those.
+pub fn eval_program_in(
+    program: &ast::Program,
+    executor: &mut Executor,
+    host: &Host,
+    recipe_dir: Option<&std::path::Path>,
+) -> std::result::Result<EvalResult, EvalError> {
+    let mut evaluator = Evaluator::new(executor, host);
+    evaluator.recipe_dir =
+        recipe_dir.map(|dir| std::path::absolute(dir).unwrap_or(dir.to_path_buf()));
+    evaluator.eval_program(program)
 }
 
 #[cfg(test)]

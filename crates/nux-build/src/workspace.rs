@@ -45,6 +45,8 @@ pub struct PackagePaths {
     pub root: PathBuf,
     pub source: PathBuf,
     pub build: PathBuf,
+    /// During a build: its dependencies' commands, linked by their names.
+    pub deps_bin: PathBuf,
     pub install: PathBuf,
     pub log: PathBuf,
     pub metadata: PathBuf,
@@ -180,6 +182,7 @@ impl Workspace {
         PackagePaths {
             source: root.join("source"),
             build: root.join("build"),
+            deps_bin: root.join("deps-bin"),
             install: root.join("install"),
             log: root.join("build.log"),
             metadata: root.join("package.json"),

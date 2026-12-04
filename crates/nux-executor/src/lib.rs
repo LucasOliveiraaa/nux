@@ -76,35 +76,19 @@ impl Executor {
         &self.cwd
     }
 
-    /// Runs `command` with both stdout and stderr appended to `log`.
+    /// Runs `command` with both stdout and stderr appended to `log`, inside
+    /// the sandbox if one is set.
     pub fn execute_logged(&self, command: &str, log: &std::fs::File) -> Result<(), String> {
-        let stdout = log
-            .try_clone()
-            .map_err(|e| format!("Failed to open log: {}", e))?;
-        let stderr = log
-            .try_clone()
-            .map_err(|e| format!("Failed to open log: {}", e))?;
-        let mut process = std::process::Command::new("sh");
-        process
-            .arg("-c")
-            .arg(command)
-            .envs(&self.env)
-            .current_dir(&self.cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr);
-        let status = self
-            .sandboxed(&mut process, |p| p.status())
-            .map_err(|e| format!("Failed to execute command: {}", e))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("Command exited with {}", status))
-        }
+        self.logged(command, log, true)
     }
 
-    /// Runs `command` with both stdout and stderr appended to `log`, but without sandboxing
+    /// Like [`Executor::execute_logged`], but always outside the sandbox,
+    /// even when one is set: for commands the user explicitly trusted.
     pub fn execute_logged_unsafe(&self, command: &str, log: &std::fs::File) -> Result<(), String> {
+        self.logged(command, log, false)
+    }
+
+    fn logged(&self, command: &str, log: &std::fs::File, sandboxed: bool) -> Result<(), String> {
         let stdout = log
             .try_clone()
             .map_err(|e| format!("Failed to open log: {}", e))?;
@@ -120,9 +104,12 @@ impl Executor {
             .stdin(std::process::Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
-        let status = process
-            .status()
-            .map_err(|e| format!("Failed to execute command: {}", e))?;
+        let status = if sandboxed {
+            self.sandboxed(&mut process, |p| p.status())
+        } else {
+            process.status()
+        }
+        .map_err(|e| format!("Failed to execute command: {}", e))?;
         if status.success() {
             Ok(())
         } else {
@@ -205,6 +192,35 @@ mod tests {
 
         let output = executor.run("sh", &args(&["-c", "kill -TERM $$"])).unwrap();
         assert_eq!(output.status, 128 + 15);
+    }
+
+    #[test]
+    fn unsafe_commands_skip_the_sandbox() {
+        if let Err(reason) = Sandbox::available() {
+            eprintln!("skipping: sandboxes are not available here: {reason}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nux-executor-unsafe-{}", std::process::id()));
+        let (build, outside) = (dir.join("build"), dir.join("outside"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut sandbox = Sandbox::new();
+        sandbox.expose(&build, Access::ReadWrite);
+        sandbox.expose_programs(std::ffi::OsStr::new("/usr/bin:/bin"));
+        let mut executor = Executor::new();
+        executor.set_cwd(&build);
+        executor.set_sandbox(Some(sandbox));
+
+        let marker = outside.join("marker");
+        let command = format!("echo hi > {}", marker.display());
+        let log = std::fs::File::create(build.join("log")).unwrap();
+        assert!(executor.execute_logged(&command, &log).is_err());
+        assert!(!marker.exists());
+        executor.execute_logged_unsafe(&command, &log).unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "hi\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

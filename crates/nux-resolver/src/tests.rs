@@ -37,8 +37,11 @@ fn add(
         dependencies: dependencies.iter().cloned().collect(),
         bin: None,
         bin_name: None,
+        bin_script: None,
+        private_artifacts: Vec::new(),
         libraries: Vec::new(),
         host: None,
+        services: Vec::new(),
     };
     resolver.add_version(name.into(), def).unwrap()
 }
@@ -316,8 +319,11 @@ fn duplicate_and_invalid_versions_are_rejected() {
         dependencies: HashSet::new(),
         bin: None,
         bin_name: None,
+        bin_script: None,
+        private_artifacts: Vec::new(),
         libraries: Vec::new(),
         host: None,
+        services: Vec::new(),
     };
     assert_eq!(
         r.add_version("gcc".into(), def("9.1")),

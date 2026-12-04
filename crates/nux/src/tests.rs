@@ -93,7 +93,8 @@ impl Project {
             input: input.as_bytes(),
             workspace: Workspace::new(self.home()),
             path: Some(self.home().join("bin").into_os_string()),
-            host: Host::empty(),
+            // As `main` sets it up.
+            host: Host::empty().installing_to(self.home().join("packages")),
             config: Config::default(),
         };
         let result = run(&options, io);
@@ -141,7 +142,13 @@ fn tool(name: &str, version: &str, extra: &str) -> String {
     )
 }
 
-const UP_TO_DATE: &str = "Nux v0.2.1
+/// The banner every command starts with.
+const BANNER: &str = concat!("Nux v", env!("CARGO_PKG_VERSION"));
+
+const UP_TO_DATE: &str = concat!(
+    "Nux v",
+    env!("CARGO_PKG_VERSION"),
+    "
 
 Environment: test
 
@@ -149,7 +156,8 @@ Resolving dependencies...
 Checking installed packages...
 
 Environment is already up to date.
-";
+"
+);
 
 #[test]
 fn sync_builds_then_reports_up_to_date() {
@@ -192,7 +200,7 @@ fn sync_builds_then_reports_up_to_date() {
     assert_eq!(
         output.join("\n") + "\n",
         format!(
-            "Nux v0.2.1
+            "{BANNER}
 
 Environment: test
 
@@ -285,6 +293,205 @@ fn declining_changes_nothing() {
         result,
         Err("no answer to the confirmation prompt; pass `--yes` to sync without asking".into())
     );
+}
+
+#[test]
+fn recipes_install_wrapper_scripts_from_their_own_files() {
+    let project = Project::new("wrapper", "wrap = \"1\"", &[]);
+    let recipe = r#"program wrap {
+    version("1");
+    bash {
+        mkdir -p $NUX_PREFIX/bin
+        cat << EOF > $NUX_PREFIX/bin/wrap
+        #!/bin/sh
+        echo "real: \$*"
+        EOF
+        chmod +x \
+            $NUX_PREFIX/bin/wrap
+    }
+    // Named like the program it wraps.
+    set_bin(script = read_file("wrap.sh"), name = "wrap");
+}"#;
+    write_files(
+        &project.dir.join("repository/wrap"),
+        &[
+            ("wrap.nux", recipe),
+            (
+                "wrap.sh",
+                "exec \"$NUX_PREFIX/bin/wrap\" --configured \"$@\"\n",
+            ),
+        ],
+    );
+    let (result, output) = project.sync(true, "");
+    assert_eq!(result, Ok(Outcome::Synced), "{output}");
+    let out = std::process::Command::new(project.home().join("bin/wrap"))
+        .args(["a", "b"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "real: --configured a b\n"
+    );
+
+    // The script is part of the recipe: changing it rebuilds.
+    std::fs::write(
+        project.dir.join("repository/wrap/wrap.sh"),
+        "echo changed\n",
+    )
+    .unwrap();
+    let (result, _) = project.sync(true, "");
+    assert_eq!(result, Ok(Outcome::Synced));
+    let out = std::process::Command::new(project.home().join("bin/wrap"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "changed\n");
+}
+
+#[test]
+fn wrappers_run_private_artifacts() {
+    let project = Project::new("private", "editor = \"1\"", &[]);
+    // A program that needs its own files, kept out of `bin/`, and a wrapper
+    // with a `#!` line of its own, so only the returned path finds it.
+    let recipe = r#"program editor {
+    version("1");
+    bash {
+        mkdir -p app/resources
+        echo "editor resources" > app/resources/about.txt
+        cat << 'EOF' > app/editor-bin
+        #!/bin/sh
+        cat "$(dirname "$0")/resources/about.txt"
+        echo "args: $*"
+        EOF
+        chmod +x app/editor-bin
+    }
+    let app = private_artifact("app");
+    let setup = read_file("setup.sh");
+    set_bin(script = """
+        #!/bin/sh
+        export EDITOR_HOME=${app}
+        ${setup}
+        exec "$EDITOR_HOME/editor-bin" "$@"
+        """, name = "editor");
+}"#;
+    write_files(
+        &project.dir.join("repository/editor"),
+        &[
+            ("editor.nux", recipe),
+            ("setup.sh", "set -- --configured \"$@\"\n"),
+        ],
+    );
+    let (result, output) = project.sync(true, "");
+    assert_eq!(result, Ok(Outcome::Synced), "{output}");
+    let out = std::process::Command::new(project.home().join("bin/editor"))
+        .arg("file.txt")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "editor resources\nargs: --configured file.txt\n"
+    );
+    let install = project.home().join("packages/editor/1/install");
+    let script = std::fs::read_to_string(install.join(".nux/bin/editor")).unwrap();
+    assert!(
+        script.contains(&format!(
+            "export EDITOR_HOME={}\n",
+            install.join(".nux/private/app").display()
+        )),
+        "{script}"
+    );
+    let commands: Vec<_> = std::fs::read_dir(project.home().join("bin"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(commands, ["editor"]);
+}
+
+#[test]
+fn synced_services_are_found_by_the_daemon() {
+    let service = r#"service("ticker", exec = "$NUX_PREFIX/bin/a", description = "Ticks", requires = ["base"]);"#;
+    let project = Project::new("services", "a = \"1\"", &[("a", &tool("a", "1", service))]);
+    assert_eq!(project.sync(true, "").0, Ok(Outcome::Synced));
+
+    let paths = nuxserviced::Paths {
+        config_dir: project.dir.join("config"),
+        workspace: project.home(),
+        socket: project.dir.join("sock"),
+    };
+    let loaded = nuxserviced::config::load(&paths);
+    assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+    let ticker = &loaded.services["ticker"];
+    let install = project.home().join("packages/a/1/install");
+    assert_eq!(ticker.dir, install);
+    assert_eq!(ticker.program, "sh");
+    assert_eq!(ticker.args, ["-c", "$NUX_PREFIX/bin/a"]);
+    assert_eq!(ticker.description.as_deref(), Some("Ticks"));
+    assert_eq!(ticker.requires, ["base"]);
+    assert_eq!(
+        ticker.env,
+        [("NUX_PREFIX".to_string(), install.display().to_string())]
+    );
+    assert_eq!(
+        ticker.origin,
+        nux_serviced_proto::Origin::Package {
+            package: "a".into(),
+            version: "1".into(),
+            environment: "test".into(),
+        }
+    );
+}
+
+#[test]
+fn unsafe_commands_need_explicit_consent() {
+    let project = Project::new("unsafe", "", &[]);
+    let marker = project.dir.join("outside");
+    let unsafe_block = format!("unsafe bash {{\n        touch {}\n    }}", marker.display());
+    project.write_env("a = \"1\"");
+    project.define("a", &tool("a", "1", &unsafe_block));
+    let listing = format!(
+        "warning: the following commands are marked `unsafe` and will run on your machine \
+         WITHOUT the sandbox's protections:\n  a:\n    $ touch {}\n",
+        marker.display()
+    );
+
+    // Accepting the build is not enough: Enter alone declines unsafe commands.
+    let (result, output) = project.sync(false, "y\n\n");
+    assert_eq!(result, Ok(Outcome::Cancelled), "{output}");
+    assert!(output.contains(&listing), "{output}");
+    assert!(output.ends_with(
+        "Run these commands outside the sandbox? Type `yes` to agree: \nSync cancelled; nothing was changed.\n"
+    ), "{output}");
+    assert!(!marker.exists() && !project.home().join("packages").exists());
+
+    // `--yes` alone refuses, before changing anything.
+    let (result, _) = project.sync(true, "");
+    assert_eq!(
+        result,
+        Err("some packages request commands to run outside the sandbox; review them and pass `--allow-unsafe` to run them".into())
+    );
+    assert!(!marker.exists() && !project.home().join("packages").exists());
+
+    // Typing `yes` runs them, outside the sandbox.
+    let (result, output) = project.sync(false, "y\nyes\n");
+    assert_eq!(result, Ok(Outcome::Synced), "{output}");
+    assert!(marker.is_file());
+    // Built packages are not asked about again.
+    assert_eq!(project.sync(false, "").0, Ok(Outcome::UpToDate));
+
+    // `--yes --allow-unsafe` runs them without asking.
+    std::fs::remove_file(&marker).unwrap();
+    project.define(
+        "a",
+        &tool("a", "1", &format!("{unsafe_block}\n    bash {{ true }}")),
+    );
+    let options = Options {
+        yes: true,
+        allow_unsafe: true,
+        ..Options::default()
+    };
+    let (result, output) = project.sync_with(options, "");
+    assert_eq!(result, Ok(Outcome::Synced), "{output}");
+    assert!(output.contains(&listing), "{output}");
+    assert!(marker.is_file());
 }
 
 #[test]
@@ -483,7 +690,7 @@ fn status_reports_requests_installs_and_pending_work() {
     assert_eq!(
         output,
         format!(
-            "Nux v0.2.1
+            "{BANNER}
 
 Environment: test ({env})
 Workspace:   {home} (not created yet)
@@ -1049,7 +1256,8 @@ fn write_files(dir: &Path, files: &[(&str, &str)]) {
 #[test]
 fn build_system_helpers_build_real_projects() {
     let project = Project::new("build-systems", "", &[]);
-    let src = project.dir.join("src");
+    // `local` sources are relative to the recipes, in `repository/`.
+    let src = project.dir.join("repository/src");
 
     // A static library built with `make`, found by a CMake project through
     // the CMAKE_PREFIX_PATH Nux exports.
@@ -1192,6 +1400,7 @@ impl Project {
             packages,
             environment,
             yes: input.is_empty(),
+            allow_unsafe: false,
             wait: false,
         };
         let result = install::run(&options, self.io(&out, input, config));
@@ -1209,6 +1418,7 @@ impl Project {
             packages,
             environment: at(&self.dir),
             yes: true,
+            allow_unsafe: false,
             wait: false,
         };
         let result = remove::run(&options, self.io(&out, "", Config::default()));
@@ -1263,7 +1473,7 @@ fn install_requests_packages_and_syncs() {
     assert_eq!(result, Ok(Outcome::Synced), "{output}");
     assert!(
         output.starts_with(&format!(
-            "Nux v0.2.1\n\nEnvironment: test\n\nRequesting in `{}`:\n  b latest\n\nResolving dependencies...\n",
+            "{BANNER}\n\nEnvironment: test\n\nRequesting in `{}`:\n  b latest\n\nResolving dependencies...\n",
             project.dir.join("Nux.toml").display()
         )),
         "{output}"

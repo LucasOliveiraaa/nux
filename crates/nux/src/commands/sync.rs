@@ -15,13 +15,16 @@ use crate::config::Config;
 use crate::environment::{Environment, Selection};
 use crate::lockfile::Lock;
 use crate::repository;
-use crate::ui::{SyncReporter, confirm, count, write_header, write_packages};
+use crate::ui::{SyncReporter, confirm, confirm_unsafe, count, write_header, write_packages};
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     pub environment: Selection,
     /// Do not ask for confirmation.
     pub yes: bool,
+    /// Run `unsafe bash` commands outside the sandbox without asking; `yes`
+    /// alone does not allow them.
+    pub allow_unsafe: bool,
     /// Fail instead of creating or changing `Nux.lock`.
     pub locked: bool,
     /// Wait for another process using the workspace instead of failing.
@@ -283,24 +286,37 @@ where
         )
         .map_err(w)?;
 
+        // Only packages about to be built run their commands.
+        let unsafe_commands: Vec<(&str, &str)> = to_build
+            .iter()
+            .flat_map(|step| {
+                step.package
+                    .commands
+                    .iter()
+                    .filter(|c| c.is_unsafe)
+                    .map(|c| (step.package.name.as_str(), c.command.as_str()))
+            })
+            .collect();
+        if !unsafe_commands.is_empty() {
+            write_unsafe_commands(&mut out, term, &unsafe_commands)?;
+        }
+
         if !options.yes && !confirm(&mut out, &mut input)? {
             writeln!(out, "\nSync cancelled; nothing was changed.").map_err(w)?;
             return Ok(Outcome::Cancelled);
         }
-
-        for step in &plan.steps {
-            for command in &step.package.commands {
-                if !command.is_unsafe {
-                    continue;
-                }
-
-                writeln!(out, "\n{} package `{}` requests authorization to run the following command on your machine:", term.paint(Style::Warning, "warning:"), step.package.name).map_err(w)?;
-                writeln!(out, "  $ {}", command.command).map_err(w)?;
-                writeln!(out, "\nThis command is marked as unsafe and will not have the sandbox's protections. If you are sure you want to run it, type 'yes' and press Enter.").map_err(w)?;
-                if !options.yes && !confirm(&mut out, &mut input)? {
-                    writeln!(out, "\nSync cancelled; nothing was changed.").map_err(w)?;
-                    return Ok(Outcome::Cancelled);
-                }
+        if !unsafe_commands.is_empty() && !options.allow_unsafe {
+            // `--yes` accepts the build, not running code outside the sandbox.
+            if options.yes {
+                return Err(
+                    "some packages request commands to run outside the sandbox; review them \
+                     and pass `--allow-unsafe` to run them"
+                        .into(),
+                );
+            }
+            if !confirm_unsafe(&mut out, &mut input)? {
+                writeln!(out, "\nSync cancelled; nothing was changed.").map_err(w)?;
+                return Ok(Outcome::Cancelled);
             }
         }
     }
@@ -526,4 +542,31 @@ fn explain(err: ResolveError, env: &Environment) -> String {
         .map(|r| format!("`{}`", r.display()))
         .collect();
     format!("{err} (searched: {})", searched.join(", "))
+}
+
+/// Lists the `unsafe bash` commands a sync would run on the host, each line
+/// prefixed with `$` like the build logs.
+fn write_unsafe_commands(
+    out: &mut impl Write,
+    term: Term,
+    commands: &[(&str, &str)],
+) -> Result<(), String> {
+    let w = |e: std::io::Error| format!("cannot write output: {e}");
+    writeln!(
+        out,
+        "\n{} the following commands are marked `unsafe` and will run on your machine \
+         WITHOUT the sandbox's protections:",
+        term.paint(Style::Warning, "warning:")
+    )
+    .map_err(w)?;
+    let mut previous = None;
+    for &(package, command) in commands {
+        if previous != Some(package) {
+            writeln!(out, "  {package}:").map_err(w)?;
+            previous = Some(package);
+        }
+        // Multi-line commands (here-documents, `if` blocks) stay aligned.
+        writeln!(out, "    $ {}", command.replace('\n', "\n      ")).map_err(w)?;
+    }
+    Ok(())
 }

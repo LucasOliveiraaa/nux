@@ -2,7 +2,7 @@
 // it builds: the programs of dependencies are on the PATH during builds.
 program pretty {
     version("1.0.0");
-    source(local = "src/pretty");
+    source(local = "src");
     add_dependency(cjson, "^1.7");
     add_dependency(lua, "^5.4");
     add_dependency(gcc);

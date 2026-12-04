@@ -85,6 +85,14 @@ pub enum BuildError {
         path: PathBuf,
         reason: String,
     },
+    /// A `private_artifact` was not produced by the build, or could not be
+    /// moved into the install prefix.
+    PrivateArtifact {
+        package: String,
+        version: String,
+        path: String,
+        reason: String,
+    },
     /// An `export_lib` library was not produced by the build.
     Library {
         package: String,
@@ -185,6 +193,15 @@ impl std::fmt::Display for BuildError {
                 f,
                 "{package} {version} declares `set_bin`, but `{}` {reason}",
                 path.display()
+            ),
+            BuildError::PrivateArtifact {
+                package,
+                version,
+                path,
+                reason,
+            } => write!(
+                f,
+                "{package} {version} declares `private_artifact(\"{path}\")`, but {reason}"
             ),
             BuildError::Library {
                 package,
@@ -549,11 +566,12 @@ impl Builder {
         executor.set_env("NUX_SOURCE_PATH", source_path.display().to_string());
         executor.set_env("NUX_BUILD", paths.build.display().to_string());
         executor.set_env("NUX_JOBS", jobs.to_string());
-        // Links are only created once everything is built, so dependencies'
-        // executables are reached through their install prefixes.
-        let mut search: Vec<String> = exports
-            .bin
-            .iter()
+        // Links in `bin/` are only created once everything is built, so
+        // dependencies' commands get links of their own, by the same names,
+        // for this build only; their directories follow.
+        let _deps_bin = DepsBin::create(&paths.deps_bin, &exports.links)?;
+        let mut search: Vec<String> = std::iter::once(&paths.deps_bin)
+            .chain(&exports.bin)
             .map(|d| d.display().to_string())
             .collect();
         search.push(self.workspace.bin_dir().display().to_string());
@@ -576,13 +594,25 @@ impl Builder {
 
         let log = std::fs::File::create(&paths.log)
             .map_err(|e| BuildError::io(format!("cannot create `{}`", paths.log.display()), e))?;
-        for BashCommand { command, .. } in &package.commands {
+        for BashCommand { command, is_unsafe } in &package.commands {
             // The command first, so the log reads like a terminal session.
-            let logged = writeln!(&log, "$ {command}").and_then(|()| (&log).flush());
+            let marker = if *is_unsafe {
+                " (unsafe, not sandboxed)"
+            } else {
+                ""
+            };
+            let logged = writeln!(&log, "${marker} {command}").and_then(|()| (&log).flush());
             logged.map_err(|e| {
                 BuildError::io(format!("cannot write `{}`", paths.log.display()), e)
             })?;
-            if let Err(status) = executor.execute_logged(command, &log) {
+            // `unsafe bash` commands were approved by the user to run on the
+            // host as they are, without the sandbox.
+            let result = if *is_unsafe {
+                executor.execute_logged_unsafe(command, &log)
+            } else {
+                executor.execute_logged(command, &log)
+            };
+            if let Err(status) = result {
                 let _ = std::fs::remove_dir_all(&paths.install);
                 return Err(BuildError::Command(Box::new(CommandFailure {
                     package: name.clone(),
@@ -595,6 +625,24 @@ impl Builder {
             }
         }
 
+        for artifact in &package.private_artifacts {
+            if let Err(reason) = keep_private(&paths.build, &paths.install, artifact) {
+                let _ = std::fs::remove_dir_all(&paths.install);
+                return Err(BuildError::PrivateArtifact {
+                    package: name.clone(),
+                    version: version.clone(),
+                    path: artifact.clone(),
+                    reason,
+                });
+            }
+        }
+        if let (Some(bin), Some(script)) = (&package.bin, &package.bin_script) {
+            let target = paths.install.join(bin);
+            write_script(&target, script, &paths.install).map_err(|e| {
+                let _ = std::fs::remove_dir_all(&paths.install);
+                BuildError::io(format!("cannot write `{}`", target.display()), e)
+            })?;
+        }
         if let Some(bin) = &package.bin {
             let target = paths.install.join(bin);
             if let Err(reason) = plan::executable(&target) {
@@ -727,14 +775,107 @@ impl Builder {
             .iter()
             .map(|s| json!({ "name": s.package.name, "version": s.package.version, "requested": s.requested }))
             .collect();
+        // What `nux-serviced` runs: in the same shape as its service files,
+        // with the command run from the install prefix.
+        let services: Vec<_> = plan
+            .steps
+            .iter()
+            .flat_map(|step| {
+                step.package.services.iter().map(move |service| {
+                    let prefix = step.paths.install.display().to_string();
+                    let mut env = serde_json::Map::new();
+                    env.insert("NUX_PREFIX".into(), prefix.clone().into());
+                    for (key, value) in &service.env {
+                        env.insert(key.clone(), value.clone().into());
+                    }
+                    json!({
+                        "name": service.name,
+                        "package": step.package.name,
+                        "version": step.package.version,
+                        "description": service.description,
+                        "exec": service.exec,
+                        "dir": prefix,
+                        "env": env,
+                        "requires": service.requires,
+                        "after": service.after,
+                        "autostart": service.autostart,
+                        "restart": service.restart,
+                    })
+                })
+            })
+            .collect();
         let path = std::fs::canonicalize(path)
             .or_else(|_| std::path::absolute(path))
             .unwrap_or_else(|_| path.to_path_buf());
-        let value = json!({ "name": name, "path": path, "packages": packages });
+        let value =
+            json!({ "name": name, "path": path, "packages": packages, "services": services });
         let path = self.workspace.record_path(name);
         let text =
             serde_json::to_string_pretty(&value).expect("json values always serialize") + "\n";
         write_atomic(&path, text.as_bytes())
+    }
+}
+
+/// Writes the script of `set_bin(script = ...)` as an executable. Without
+/// a `#!` line of its own, it runs with `sh`, with `$NUX_PREFIX` set to the
+/// package's install directory.
+fn write_script(target: &Path, script: &str, prefix: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text = if script.starts_with("#!") {
+        script.to_string()
+    } else {
+        let prefix = prefix.display().to_string().replace('\'', r"'\''");
+        format!("#!/bin/sh\nNUX_PREFIX='{prefix}'\n{script}")
+    };
+    std::fs::write(target, text)?;
+    std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755))
+}
+
+/// Moves `artifact`, a path in the build directory, to the same path in
+/// the install prefix's private directory. The reason it can't otherwise.
+fn keep_private(build: &Path, install: &Path, artifact: &str) -> Result<(), String> {
+    let from = build.join(artifact);
+    if from.symlink_metadata().is_err() {
+        return Err(format!(
+            "the build left nothing at `{artifact}` in its build directory (`{}`)",
+            build.display()
+        ));
+    }
+    let to = install.join(nux_eval::PRIVATE_DIR).join(artifact);
+    if to.symlink_metadata().is_ok() {
+        return Err(format!("`{}` already exists", to.display()));
+    }
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+    }
+    // Both are in the package's directory, so this is a rename on the same
+    // file system: directories move whole, symbolic links stay links.
+    std::fs::rename(&from, &to).map_err(|e| format!("cannot move it to `{}`: {e}", to.display()))
+}
+
+/// The links to dependencies' commands of one build; removed when dropped,
+/// whether the build succeeded or not.
+struct DepsBin<'a>(&'a Path);
+
+impl<'a> DepsBin<'a> {
+    fn create(dir: &'a Path, links: &[(String, PathBuf)]) -> Result<Self, BuildError> {
+        reset_dir(dir)?;
+        for (name, target) in links {
+            let link = dir.join(name);
+            std::os::unix::fs::symlink(target, &link)
+                .map_err(|e| BuildError::io(format!("cannot link `{}`", link.display()), e))?;
+        }
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for DepsBin<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0);
     }
 }
 

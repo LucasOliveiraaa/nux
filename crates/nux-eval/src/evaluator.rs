@@ -33,6 +33,11 @@ pub(crate) struct Evaluator<'e> {
     pub(crate) executor: &'e mut Executor,
     pub(crate) host: &'e Host,
     pub(crate) context: EvalContext,
+    /// The directory of the recipe file, whose files `read_file` and
+    /// `source(local = ...)` may use.
+    pub(crate) recipe_dir: Option<std::path::PathBuf>,
+    /// The name of the program being evaluated.
+    pub(crate) program: String,
 }
 
 impl<'e> Evaluator<'e> {
@@ -41,6 +46,8 @@ impl<'e> Evaluator<'e> {
             executor,
             host,
             context: EvalContext::new(),
+            recipe_dir: None,
+            program: String::new(),
         }
     }
 
@@ -52,6 +59,7 @@ impl<'e> Evaluator<'e> {
     }
 
     pub(crate) fn eval_program(&mut self, program: &ast::Program) -> Result<EvalResult> {
+        self.program = program.name.name.clone();
         // Whether it ran to the end or returned, the program is complete.
         self.eval_statements(&program.statements)?;
         self.context.finish_version();
@@ -180,6 +188,10 @@ impl<'e> Evaluator<'e> {
         match &expr.kind {
             ast::ExprKind::Literal(ast::Literal::String(string)) => {
                 let interpolated = self.interpolate_string(string, span, true)?;
+                Ok(Value::String(interpolated))
+            }
+            ast::ExprKind::Literal(ast::Literal::Text(text)) => {
+                let interpolated = self.interpolate_string(text, span, false)?;
                 Ok(Value::String(interpolated))
             }
             ast::ExprKind::Literal(ast::Literal::Number(num)) => Ok(Value::Number(*num)),

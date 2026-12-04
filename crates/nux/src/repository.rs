@@ -108,21 +108,33 @@ fn evaluate(
         .collect()
 }
 
-/// The `.nux` files directly inside `repository`, sorted by name.
+/// Every `.nux` file in `repository` and its subdirectories, so that a
+/// recipe can sit in a directory of its own with the files it uses.
+/// Hidden directories (`.git`...) are skipped, and symbolic links to
+/// directories are not followed. Sorted by path, for a stable order.
 fn definition_files(repository: &Path) -> Result<Vec<PathBuf>, String> {
-    let entries = std::fs::read_dir(repository).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            format!("repository `{}` does not exist", repository.display())
-        }
-        _ => format!("cannot read repository `{}`: {e}", repository.display()),
-    })?;
     let mut files = Vec::new();
-    for entry in entries {
-        let path = entry
-            .map_err(|e| format!("cannot read repository `{}`: {e}", repository.display()))?
-            .path();
-        if path.extension().is_some_and(|ext| ext == "nux") && path.is_file() {
-            files.push(path);
+    let mut dirs = vec![repository.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound if dir == repository => {
+                format!("repository `{}` does not exist", repository.display())
+            }
+            _ => format!("cannot read repository `{}`: {e}", dir.display()),
+        })?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("cannot read repository `{}`: {e}", dir.display()))?;
+            let path = entry.path();
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if is_dir {
+                if !hidden {
+                    dirs.push(path);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "nux") && path.is_file() {
+                files.push(path);
+            }
         }
     }
     files.sort();
@@ -142,7 +154,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (file, contents) in files {
-            std::fs::write(dir.join(file), contents).unwrap();
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
         }
         dir
     }
@@ -179,6 +193,82 @@ mod tests {
         assert_eq!(
             plan(&resolver, &[("cmake", "4.2.0")]),
             ["gcc@12", "cmake@4.2.0"]
+        );
+    }
+
+    #[test]
+    fn recipes_in_subdirectories_use_their_own_files() {
+        let dir = repo(
+            "nested",
+            &[
+                ("top.nux", r#"program top { version("1"); }"#),
+                (
+                    "wrap/wrap.nux",
+                    r#"program wrap {
+                        version("1");
+                        source(local = "src");
+                        set_bin(script = read_file("run.sh"), name = "wrap");
+                    }"#,
+                ),
+                ("wrap/run.sh", "exec real \"$@\"\n"),
+                ("wrap/src/main.c", "int main;"),
+                (".git/broken.nux", "not a recipe"),
+            ],
+        );
+        let resolver = load(std::slice::from_ref(&dir), &Host::empty(), DEFAULT_JOBS).unwrap();
+        assert_eq!(resolver.packages().len(), 2);
+        let resolved = resolver.resolve(&[Request::new("wrap", "1")]).unwrap();
+        let wrap = &resolved[0];
+        assert_eq!(wrap.bin.as_deref(), Some(".nux/bin/wrap"));
+        assert_eq!(wrap.bin_script.as_deref(), Some("exec real \"$@\"\n"));
+        let source = wrap.source.as_ref().unwrap();
+        assert_eq!(
+            std::fs::canonicalize(source.root.as_ref().unwrap()).unwrap(),
+            std::fs::canonicalize(dir.join("wrap")).unwrap()
+        );
+
+        // Only files of the recipe's own directory.
+        for (call, message) in [
+            (
+                r#"read_file("../top.nux")"#,
+                "`path` of `read_file` must be a path inside the recipe's directory, found `../top.nux`",
+            ),
+            (
+                r#"read_file("/etc/passwd")"#,
+                "`path` of `read_file` must be a path inside the recipe's directory, found `/etc/passwd`",
+            ),
+            (
+                r#"read_file("missing")"#,
+                "`missing` does not exist next to the recipe",
+            ),
+            (
+                r#"source(local = "../wrap")"#,
+                "`local` of `source` must be a path inside the recipe's directory, found `../wrap`",
+            ),
+        ] {
+            let dir = repo(
+                "outside",
+                &[(
+                    "bad/bad.nux",
+                    &format!(r#"program bad {{ version("1"); {call}; }}"#),
+                )],
+            );
+            std::os::unix::fs::symlink("/etc", dir.join("bad/etc")).unwrap();
+            let error = load(&[dir], &Host::empty(), DEFAULT_JOBS).err().unwrap();
+            assert!(error.contains(message), "{call}: {error}");
+        }
+        let dir = repo(
+            "symlink",
+            &[(
+                "bad/bad.nux",
+                r#"program bad { version("1"); read_file("etc/hostname"); }"#,
+            )],
+        );
+        std::os::unix::fs::symlink("/etc", dir.join("bad/etc")).unwrap();
+        let error = load(&[dir], &Host::empty(), DEFAULT_JOBS).err().unwrap();
+        assert!(
+            error.contains("`etc/hostname` leads outside the recipe's directory"),
+            "{error}"
         );
     }
 

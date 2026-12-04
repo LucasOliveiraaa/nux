@@ -16,11 +16,12 @@ pub enum Topic {
     Clean,
     Purge,
     Reset,
+    Svc,
     Help,
 }
 
 impl Topic {
-    pub const ALL: [Topic; 9] = [
+    pub const ALL: [Topic; 10] = [
         Topic::Init,
         Topic::Sync,
         Topic::Status,
@@ -29,6 +30,7 @@ impl Topic {
         Topic::Clean,
         Topic::Purge,
         Topic::Reset,
+        Topic::Svc,
         Topic::Help,
     ];
 
@@ -74,6 +76,13 @@ const GLOBAL: Opt = (
     &["Use the global environment", "(~/.config/nux/Nux.toml)"],
 );
 const YES: Opt = ("-y, --yes", &["Do not ask for confirmation"]);
+const ALLOW_UNSAFE: Opt = (
+    "--allow-unsafe",
+    &[
+        "Run `unsafe bash` commands outside the",
+        "sandbox without asking (`-y` alone refuses)",
+    ],
+);
 const WAIT: Opt = (
     "--wait",
     &[
@@ -85,7 +94,7 @@ const DRY_RUN: Opt = ("--dry-run", &["Only list what would be removed"]);
 const HELP: Opt = ("-h, --help", &["Print this help"]);
 
 /// In the order of [`Topic`].
-const PAGES: [Page; 9] = [
+const PAGES: [Page; 10] = [
     Page {
         name: "init",
         synopsis: "init [path]",
@@ -106,12 +115,14 @@ never overwritten.",
         name: "sync",
         synopsis: "sync",
         summary: "Build every package an environment requests",
-        usage: &["nux sync [-e <path> | -g] [-y] [--locked] [--wait]"],
+        usage: &["nux sync [-e <path> | -g] [-y] [--allow-unsafe] [--locked] [--wait]"],
         description: "\
 Resolves the environment, downloads missing sources, builds what is not
 installed (each build in a sandbox), and links the executables into
-~/.nux/bin. Asks before building. Nux.lock is written when the resolution
-or the sources change.",
+~/.nux/bin. Asks before building. Commands in `unsafe bash` blocks run
+outside the sandbox, so they are listed and need a typed `yes` (or
+`--allow-unsafe`). Nux.lock is written when the resolution or the sources
+change.",
         options: &[
             ENVIRONMENT,
             GLOBAL,
@@ -120,6 +131,7 @@ or the sources change.",
                 &["Fail instead of creating or changing Nux.lock"],
             ),
             YES,
+            ALLOW_UNSAFE,
             WAIT,
             HELP,
         ],
@@ -145,14 +157,14 @@ date, and what `nux sync` would do. Changes nothing.",
         name: "install",
         synopsis: "install <package>...",
         summary: "Request packages in an environment and sync it",
-        usage: &["nux install <package>... [-e <path> | -g] [-y] [--wait]"],
+        usage: &["nux install <package>... [-e <path> | -g] [-y] [--allow-unsafe] [--wait]"],
         description: "\
 Adds each package to the environment's [packages], keeping the file's
 comments and layout, then syncs it. A package is `name` (any version, or
 the requirement already there) or `name@requirement`. Nux.toml is only
 written once the sync goes ahead. Outside of an environment, packages go
 to the global one, which is created if needed.",
-        options: &[ENVIRONMENT, GLOBAL, YES, WAIT, HELP],
+        options: &[ENVIRONMENT, GLOBAL, YES, ALLOW_UNSAFE, WAIT, HELP],
         examples: &[
             "nux install jq",
             "nux install ripgrep@^14 \"cmake@>=4, <5\"",
@@ -163,13 +175,13 @@ to the global one, which is created if needed.",
         name: "remove",
         synopsis: "remove <package>...",
         summary: "Remove packages from an environment and sync it",
-        usage: &["nux remove <package>... [-e <path> | -g] [-y] [--wait]"],
+        usage: &["nux remove <package>... [-e <path> | -g] [-y] [--allow-unsafe] [--wait]"],
         description: "\
 Removes each package from the environment's [packages], then syncs it.
 Its executable links go, unless another environment uses the same
 version. Installations stay; `nux purge` removes the ones no environment
 uses.",
-        options: &[ENVIRONMENT, GLOBAL, YES, WAIT, HELP],
+        options: &[ENVIRONMENT, GLOBAL, YES, ALLOW_UNSAFE, WAIT, HELP],
         examples: &["nux remove jq", "nux remove -g lazygit && nux purge"],
     },
     Page {
@@ -240,6 +252,54 @@ configuration are not touched.",
         examples: &["nux reset --dry-run", "nux reset --keep-cache -y"],
     },
     Page {
+        name: "svc",
+        synopsis: "svc <subcommand>",
+        summary: "Run and supervise services with nux-serviced",
+        usage: &[
+            "nux svc list",
+            "nux svc status <service>",
+            "nux svc start <service>...",
+            "nux svc stop <service>...",
+            "nux svc restart <service>...",
+            "nux svc logs <service> [-n <lines>] [-f]",
+            "nux svc reload",
+            "nux svc daemon [--foreground]",
+            "nux svc shutdown",
+        ],
+        description: "\
+Controls nux-serviced, a service manager that runs in your session: it
+starts services in dependency order, restarts them when they fail, and
+keeps their logs in ~/.nux/services/logs. `start` and `restart` start the
+daemon when it is not running; `daemon` starts it alone (with its
+autostart services), and `shutdown` stops every service and the daemon.
+
+Services come from files in ~/.config/nux/services/<name>.toml, and from
+`service(...)` in the recipes of installed packages. `reload` reads them
+again; `nux sync` does it for you. Stopping a service stops the running
+services that require it first.",
+        options: &[
+            (
+                "-n, --lines <n>",
+                &["`logs`: how many lines to show [default: 50]"],
+            ),
+            ("-f, --follow", &["`logs`: keep printing new lines"]),
+            (
+                "--foreground",
+                &[
+                    "`daemon`: run in this terminal, for a login",
+                    "script or a systemd user unit",
+                ],
+            ),
+            HELP,
+        ],
+        examples: &[
+            "nux svc start web",
+            "nux svc list",
+            "nux svc logs web -f",
+            "nux svc restart db   # and the services using it",
+        ],
+    },
+    Page {
         name: "help",
         synopsis: "help [command]",
         summary: "Print this help, or a command's help",
@@ -257,8 +317,10 @@ const COLUMN: usize = 32;
 
 /// `nux help`: every command, and how to learn more.
 pub fn general() -> String {
-    let mut text =
-        String::from("nux v0.2.1 - build and manage packages from .nux definitions\n\nUsage:\n");
+    let mut text = format!(
+        "nux v{} - build and manage packages from .nux definitions\n\nUsage:\n",
+        env!("CARGO_PKG_VERSION")
+    );
     text.push_str("    nux <command> [options]\n    nux help [command]\n\nCommands:\n");
     for topic in Topic::ALL {
         let page = topic.page();

@@ -57,6 +57,92 @@ fn undefined_interpolation_is_an_error_not_a_panic() {
 }
 
 #[test]
+fn text_blocks_leave_unknown_names_to_the_shell() {
+    assert_eq!(
+        commands(
+            r#"let tool = "jq";
+            let script = """
+                exec ${tool} "$@" --home ${HOME}
+                """;
+            bash { ${script} }"#
+        ),
+        ["exec jq \"$@\" --home ${HOME}\n"]
+    );
+}
+
+#[test]
+fn services_are_declared() {
+    let Ok(result) = run(r#"let port = "6380";
+        service("redis", exec = "redis-server --port ${port}", description = "Cache",
+                env = ["A=1", "B=x=y"], requires = ["net"], autostart = true, restart = "always");
+        service("plain", "sleep 1");"#)
+    else {
+        panic!("evaluation failed")
+    };
+    let services = &result.versions[0].services;
+    assert_eq!(
+        services[0],
+        Service {
+            name: "redis".into(),
+            exec: "redis-server --port 6380".into(),
+            description: Some("Cache".into()),
+            env: vec![("A".into(), "1".into()), ("B".into(), "x=y".into())],
+            requires: vec!["net".into()],
+            after: vec![],
+            autostart: true,
+            restart: "always".into(),
+        }
+    );
+    assert_eq!(
+        (services[1].autostart, services[1].restart.as_str()),
+        (false, "on-failure")
+    );
+
+    let error = |body: &str| run_err(body).0;
+    assert_eq!(
+        error(r#"service("a", "x"); service("a", "y");"#),
+        "service `a` is already declared"
+    );
+    assert_eq!(
+        error(r#"service("a", "x", restart = "sometimes");"#),
+        "invalid restart policy `sometimes`; must be `never`, `on-failure` or `always`"
+    );
+    assert_eq!(
+        error(r#"service("a", "x", env = ["NOEQUALS"]);"#),
+        "`env` of `service` expects `NAME=value` strings, found `NOEQUALS`"
+    );
+    assert_eq!(
+        error(r#"service("a", "x", requires = ["a"]);"#),
+        "service `a` cannot depend on itself"
+    );
+    assert!(error(r#"service("../a", "x");"#).starts_with("invalid service name `../a`"));
+    assert_eq!(
+        error(r#"service("a", " ");"#),
+        "`service` needs a command in `exec`"
+    );
+}
+
+#[test]
+fn unsafe_bash_commands_are_marked() {
+    let Ok(result) = run(r#"let d = "/opt"; bash { make } unsafe bash { ls ${d} $HOME }"#) else {
+        panic!("evaluation failed")
+    };
+    assert_eq!(
+        result.versions[0].commands,
+        [
+            BashCommand {
+                is_unsafe: false,
+                command: "make".into()
+            },
+            BashCommand {
+                is_unsafe: true,
+                command: "ls /opt $HOME".into()
+            },
+        ]
+    );
+}
+
+#[test]
 fn bash_interpolation_keeps_shell_variables() {
     assert_eq!(
         commands(r#"let v = "4.2"; bash { echo ${v} ${HOME} $PATH }"#),
@@ -859,5 +945,61 @@ fn set_bin_can_name_the_link() {
     assert_eq!(
         err("a b"),
         "the link name `a b` must not contain spaces or control characters"
+    );
+}
+
+#[test]
+fn private_artifacts_are_recorded_and_located() {
+    let src = r#"program vscode {
+        version("1.95");
+        let app = private_artifact("./VSCode-linux-x64/");
+        set_bin(script = "exec ${app}/code \"$@\"", name = "code");
+    }"#;
+    let (arena, program) = parse(src);
+    let host = Host::empty().installing_to("/home/u/.nux/packages");
+    let result = eval_program_with_host(&program, &mut Executor::new(), &host)
+        .unwrap_or_else(|e| panic!("{}", e.render(&arena)));
+    let version = &result.versions[0];
+    assert_eq!(version.private_artifacts, ["VSCode-linux-x64"]);
+    assert_eq!(
+        version.bin_script.as_deref(),
+        Some(
+            "exec /home/u/.nux/packages/vscode/1.95/install/.nux/private/VSCode-linux-x64/code \"$@\""
+        )
+    );
+
+    // Without a workspace, the shell finds it from `$NUX_PREFIX`.
+    assert_eq!(
+        commands(r#"let tool = private_artifact("out/tool"); bash { ${tool} --version }"#),
+        ["$NUX_PREFIX/.nux/private/out/tool --version"]
+    );
+}
+
+#[test]
+fn private_artifacts_stay_in_the_build_directory() {
+    for path in ["../x", "/opt/x", "", ".", "a/../../b"] {
+        let (message, _) = run_err(&format!(r#"private_artifact("{path}");"#));
+        assert_eq!(
+            message,
+            format!("`private_artifact` expects a path inside the build directory, found `{path}`")
+        );
+    }
+    assert_eq!(
+        run_err(r#"private_artifact("app"); private_artifact("./app");"#),
+        (
+            "`app` is already a private artifact".into(),
+            r#"private_artifact("./app")"#.into()
+        )
+    );
+    assert_eq!(
+        run_err(r#"private_artifact("app"); private_artifact("app/data");"#).0,
+        "`app/data` overlaps the private artifact `app`"
+    );
+    let (arena, program) = parse(r#"program p { private_artifact("x"); version("1"); }"#);
+    let error = eval_program(&program, &mut Executor::new()).err().unwrap();
+    assert!(
+        error.message.contains("`private_artifact`"),
+        "{}",
+        error.render(&arena)
     );
 }

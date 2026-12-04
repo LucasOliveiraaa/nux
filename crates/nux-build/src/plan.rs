@@ -152,7 +152,11 @@ pub(crate) fn plan(
                 .add(&package.name)
                 .add(&package.version)
                 .add(source_fingerprint.as_deref().unwrap_or(""))
-                .add(package.bin.as_deref().unwrap_or(""));
+                .add(package.bin.as_deref().unwrap_or(""))
+                .add(package.bin_script.as_deref().unwrap_or(""));
+            for artifact in &package.private_artifacts {
+                fingerprint.add("private").add(artifact);
+            }
             for library in &package.libraries {
                 fingerprint
                     .add(&library.name)
@@ -164,6 +168,10 @@ pub(crate) fn plan(
                 fingerprint.add("host").add(&host.path.to_string_lossy());
             }
             for command in &package.commands {
+                // Running a command outside the sandbox can build something else.
+                if command.is_unsafe {
+                    fingerprint.add("unsafe");
+                }
                 fingerprint.add(&command.command);
             }
             for dependency in &package.dependencies {
@@ -194,6 +202,10 @@ pub(crate) fn plan(
                             .libraries
                             .iter()
                             .all(|lib| library(&paths.install, lib).is_ok())
+                        && package.private_artifacts.iter().all(|artifact| {
+                            let path = paths.install.join(nux_eval::PRIVATE_DIR).join(artifact);
+                            path.symlink_metadata().is_ok()
+                        })
                         && pinned(&record.identity)
                 }),
             };
@@ -201,7 +213,10 @@ pub(crate) fn plan(
                 _ if package.host.is_some() => SourceStatus::None,
                 None => SourceStatus::None,
                 Some(source) => match &source.kind {
-                    SourceKind::Local(path) => SourceStatus::Local(local_root.join(path)),
+                    SourceKind::Local(path) => {
+                        let root = source.root.as_deref().unwrap_or(local_root);
+                        SourceStatus::Local(root.join(path))
+                    }
                     _ if source_cached(&metadata, &paths, source_fingerprint.as_deref())
                         && metadata
                             .source

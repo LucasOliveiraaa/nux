@@ -12,6 +12,8 @@ pub struct Options {
     pub packages: Vec<String>,
     pub environment: Selection,
     pub yes: bool,
+    /// Run `unsafe bash` commands without asking.
+    pub allow_unsafe: bool,
     pub wait: bool,
 }
 
@@ -23,6 +25,7 @@ where
     let sync_options = sync::Options {
         environment: options.environment.clone(),
         yes: options.yes,
+        allow_unsafe: options.allow_unsafe,
         locked: false,
         wait: options.wait,
     };
